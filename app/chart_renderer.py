@@ -389,7 +389,7 @@ def render_chart_png(bundle: dict[str, Any]) -> bytes:
     # Footer watermark
     draw.text(
         (MARGIN_L, IMG_H - 22),
-        "Antigravity Deriv Sniper v2.3 • Memoire 50h SMC + Ichimoku (9,26,52,26) • Prop-Firm 10$ (1R = 2$)",
+        "Antigravity Deriv Sniper v2.4 • Memoire 50h SMC + Ichimoku (9,26,52,26) • Prop-Firm 10$ (1R = 2$)",
         fill=TEXT_MUTED,
         font=font_xs,
     )
