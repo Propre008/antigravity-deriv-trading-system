@@ -154,6 +154,12 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     else:
         lot_line = ""
 
+    ext_warn_line = (
+        f"⚠️ <b>Attention Délai Cron ({ext_txt}) :</b> prix déjà avancé &gt; 0.40 ATR, attends un léger repli vers <code>{row.get('entry_est')}</code>.\n\n"
+        if row.get("is_extended")
+        else ""
+    )
+
     msg = (
         f"🚨 <b>TICKET INSTANTANÉ — {tier} ({row.get('score', 0)}/100)</b>\n"
         f"📌 <b>{name}</b> (<code>{code}</code>) | <code>5m</code> ({bar_utc})\n\n"
@@ -161,6 +167,7 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         f"• <b>Stop Loss (SL) :</b> <code>{row.get('sl_est')}</code>\n"
         f"• <b>TP1 (2.0R) :</b> <code>{row.get('tp1_est')}</code>\n"
         f"• <b>TP2 (2.5R) :</b> <code>{row.get('tp2_est')}</code>\n\n"
+        f"{ext_warn_line}"
         f"{lot_line}"
         f"⚙️ <b>Moteur :</b> {kumo} | <code>ADX {row.get('adx')}</code> | <code>RSI 1h {row.get('rsi_1h')}</code> | <code>R:R {row.get('rr_struct')}</code>\n"
         f"🎯 <b>Déclencheur :</b> {trig}\n\n"
@@ -403,7 +410,7 @@ async def api_scan(
     fresh_candidates = [
         h
         for h in payload["actionable"]
-        if not h.get("is_extended")
+        if (h.get("extension_atr") is None or float(h["extension_atr"]) <= 1.20)
         and h.get("risk_ok_2usd") is not False
         and h.get("closed_bar_ts") is not None
         and (now_ts - float(h["closed_bar_ts"])) < 600.0
