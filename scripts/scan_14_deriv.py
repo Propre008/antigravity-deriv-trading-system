@@ -568,28 +568,35 @@ def _evaluate_direction(
         base_sl = min(tapped_zone["bottom"], l) if tapped_zone is not None else l
         sl_est = base_sl - 1.0 * atr
         risk = max(c - sl_est, 1.0 * atr)
-        obstacles = [max(z["bottom"], c) for z in smc["bear_fvgs"] if z["top"] > c] + [
+        raw_obstacles = [max(z["bottom"], c) for z in smc["bear_fvgs"] if z["top"] > c] + [
             max(z["bottom"], c) for z in smc["bear_obs"] if z["top"] > c
         ]
         if not clean_bos_20 and smc["swing_high_20"] > c + 0.05 * atr:
-            obstacles.append(smc["swing_high_20"])
-        obstacle = min(obstacles) if obstacles else (c + 2.5 * risk)
+            raw_obstacles.append(smc["swing_high_20"])
+        nearest_raw = min(raw_obstacles) if raw_obstacles else None
+        obstacle = nearest_raw if nearest_raw is not None else (c + 2.5 * risk)
         room = max(obstacle - c, 0.0)
+        room_unclamped = (nearest_raw - c) if nearest_raw is not None else float("inf")
     else:
         base_sl = max(tapped_zone["top"], h) if tapped_zone is not None else h
         sl_est = base_sl + 1.0 * atr
         risk = max(sl_est - c, 1.0 * atr)
-        obstacles = [min(z["top"], c) for z in smc["bull_fvgs"] if z["bottom"] < c] + [
+        raw_obstacles = [min(z["top"], c) for z in smc["bull_fvgs"] if z["bottom"] < c] + [
             min(z["top"], c) for z in smc["bull_obs"] if z["bottom"] < c
         ]
         if not clean_bos_20 and smc["swing_low_20"] < c - 0.05 * atr:
-            obstacles.append(smc["swing_low_20"])
-        obstacle = max(obstacles) if obstacles else (c - 2.5 * risk)
+            raw_obstacles.append(smc["swing_low_20"])
+        nearest_raw = max(raw_obstacles) if raw_obstacles else None
+        obstacle = nearest_raw if nearest_raw is not None else (c - 2.5 * risk)
         room = max(c - obstacle, 0.0)
+        room_unclamped = (c - nearest_raw) if nearest_raw is not None else float("inf")
 
     rr_struct = round(room / risk, 2) if risk > 0 else 0.0
     tp1_est = c + (2.0 * risk if is_buy else -2.0 * risk)
     tp2_est = obstacle if rr_struct >= 2.0 else (c + (2.5 * risk if is_buy else -2.5 * risk))
+    tp3_est = c + (3.5 * risk if is_buy else -3.5 * risk)
+    tp4_est = c + (5.0 * risk if is_buy else -5.0 * risk)
+    runner_clear = (risk > 0) and (room_unclamped >= 3.5 * risk)
 
     safety_core = bool(outside_kumo and di_aligned and adx_strict and has_confirm_trigger and rr_struct >= 2.0)
     soft_misses = sum([not tk_strict, not rsi_strict])
@@ -658,6 +665,9 @@ def _evaluate_direction(
         "sl_est": sl_est,
         "tp1_est": tp1_est,
         "tp2_est": tp2_est,
+        "tp3_est": tp3_est,
+        "tp4_est": tp4_est,
+        "runner_clear": runner_clear,
         "obstacle": obstacle,
         "rr_struct": rr_struct,
     }
@@ -808,6 +818,11 @@ def _analyze_with_context(
         "sl_est": round(best["sl_est"], prec) if best["sl_est"] is not None else None,
         "tp1_est": round(best["tp1_est"], prec) if best["tp1_est"] is not None else None,
         "tp2_est": round(best["tp2_est"], prec) if best["tp2_est"] is not None else None,
+        "tp3_est": round(best["tp3_est"], prec) if best.get("tp3_est") is not None else None,
+        "tp4_est": round(best["tp4_est"], prec) if best.get("tp4_est") is not None else None,
+        "runner_ok": bool(
+            best.get("runner_clear") and float(best.get("rr_struct") or 0.0) >= 2.5 and float(adx or 0.0) >= 32.0
+        ),
         "rr_struct": best["rr_struct"],
         "extension_atr": extension_atr,
         "is_extended": is_extended,

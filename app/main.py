@@ -24,7 +24,7 @@ from scripts.scan_14_deriv import (
     run_once_async,
 )
 
-app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.5.0")
+app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.6.0")
 store = CloudStateStore()
 
 SYMBOL_ALIASES = {
@@ -133,6 +133,18 @@ async def send_telegram_photo(
         return bool(resp.json().get("ok"))
 
 
+def _format_runner_line(row: dict[str, Any]) -> str:
+    """Format the bonus Zone Runner line when open sky and strong ADX conditions hold."""
+    if not row.get("runner_ok") or row.get("tp3_est") is None or row.get("tp4_est") is None:
+        return ""
+    return (
+        f"🚀 <b>Zone Runner (Ciel ouvert, ADX {row.get('adx')}) :</b> "
+        f"TP3 (3.5R) = <code>{row.get('tp3_est')}</code> | "
+        f"TP4 (5.0R) = <code>{row.get('tp4_est')}</code> "
+        f"<i>(Trailing Tenkan/Kijun dès +2.0R)</i>\n"
+    )
+
+
 def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     tier = html.escape(str(row.get("status", "")))
     name = html.escape(str(row.get("name", "")))
@@ -160,13 +172,16 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         else ""
     )
 
+    runner_line = _format_runner_line(row)
+
     msg = (
         f"🚨 <b>TICKET INSTANTANÉ — {tier} ({row.get('score', 0)}/100)</b>\n"
         f"📌 <b>{name}</b> (<code>{code}</code>) | <code>5m</code> ({bar_utc})\n\n"
         f"• <b>Entrée clôture :</b> <code>{row.get('entry_est')}</code> (Live : <code>{row.get('live_price')}</code>, {ext_txt})\n"
         f"• <b>Stop Loss (SL) :</b> <code>{row.get('sl_est')}</code>\n"
         f"• <b>TP1 (2.0R) :</b> <code>{row.get('tp1_est')}</code>\n"
-        f"• <b>TP2 (2.5R) :</b> <code>{row.get('tp2_est')}</code>\n\n"
+        f"• <b>TP2 (2.5R) :</b> <code>{row.get('tp2_est')}</code>\n"
+        f"{runner_line}\n"
         f"{ext_warn_line}"
         f"{lot_line}"
         f"⚙️ <b>Moteur :</b> {kumo} | <code>ADX {row.get('adx')}</code> | <code>RSI 1h {row.get('rsi_1h')}</code> | <code>R:R {row.get('rr_struct')}</code>\n"
@@ -214,11 +229,33 @@ def _format_radar_summary(payload: dict[str, Any], header_label: str = "RADAR CL
     return "\n".join(lines)
 
 
+def _format_reward_paliers(equity_usd: float) -> str:
+    """Format Prop-Firm reward milestone ladder ($20 -> $40 -> $60 -> $100)."""
+    tiers = (20.0, 40.0, 60.0, 100.0)
+    unlocked = [t for t in tiers if equity_usd >= t]
+    badges = " · ".join(f"{'✅' if equity_usd >= t else '🔒'}${int(t)}" for t in tiers)
+    next_tier = next((t for t in tiers if equity_usd < t), None)
+    if next_tier is None:
+        return f"🏆 <b>Paliers :</b> {badges} (Tous débloqués !)"
+    prev_tier = unlocked[-1] if unlocked else 10.0
+    span = max(next_tier - prev_tier, 1.0)
+    pct = max(0, min(100, int(round(((equity_usd - prev_tier) / span) * 100))))
+    rem_usd = max(next_tier - equity_usd, 0.0)
+    rem_r = rem_usd / 2.0
+    return (
+        f"🏆 <b>Paliers :</b> {badges}\n"
+        f"🎯 <b>Prochain objectif (${int(next_tier)}) :</b> <code>{pct}%</code> "
+        f"(reste <code>${rem_usd:.2f}</code> / <code>{rem_r:.1f}R</code>)"
+    )
+
+
 def _format_stats_message(s: dict[str, Any]) -> str:
     pf = s["profit_factor"] if isinstance(s["profit_factor"], str) else fmt_num(s["profit_factor"], 2)
+    paliers_line = _format_reward_paliers(float(s.get("equity_usd") or 0.0))
     lines = [
         f"💼 <b>{html.escape(str(s['account_name']))}</b>",
         f"💰 <b>Equity :</b> <code>${s['equity_usd']:.2f}</code> ({fmt_signed(s['net_pnl_usd'], 2, '$')} / {fmt_signed(s['cum_r'], 2, '', 'R')})",
+        f"{paliers_line}",
         f"🎯 <b>Balles $2 (1R) :</b> <code>{s['bullets_left']}</code> | 🛡️ <b>Garde-fou :</b> <b>{s['guardrail_status']}</b>",
         f"📊 <b>Trades :</b> {s['closed_count']} clos ({s['wins']}W / {s['losses']}L / {s['be']}BE) | {s['open_trades_count']} ouvert(s)",
         f"📈 <b>WinRate :</b> {fmt_num(s['win_rate'], 1, '', '%')} | <b>PF :</b> {pf} | <b>Exp :</b> {fmt_signed(s['expectancy_r'], 2, '', 'R')}",
@@ -240,7 +277,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "service": "antigravity-deriv-sniper",
-        "version": "v2.5-cloud",
+        "version": "v2.6-cloud",
         "blob_configured": store.has_blob,
     }
 
@@ -318,6 +355,7 @@ async def api_antigravity_signal(
         if None not in (lot_sugg, est_risk, min_risk)
         else ""
     )
+    runner_line = _format_runner_line(r)
     comment_line = f"\n💬 <b>Note Antigravity :</b> <i>{html.escape(comment)}</i>\n" if comment.strip() else "\n"
     caption = (
         f"🧠 <b>NOTIFICATION DIRECTE D'ANTIGRAVITY (DU CHAT)</b>\n"
@@ -328,6 +366,7 @@ async def api_antigravity_signal(
         f"(Live : <code>{r.get('live_price')}</code>)\n"
         f"• <b>SL :</b> <code>{r.get('sl_est')}</code> | <b>TP1 (2.0R) :</b> <code>{r.get('tp1_est')}</code> | "
         f"<b>TP2 (2.5R) :</b> <code>{r.get('tp2_est')}</code>\n"
+        f"{runner_line}"
         f"{lot_line}"
         f"⚙️ <b>Moteur :</b> {html.escape(str(r.get('kumo_state')))} | <code>ADX {r.get('adx')}</code> | "
         f"<code>RSI 1h {r.get('rsi_1h')}</code> | <code>R:R {r.get('rr_struct')}</code>"

@@ -272,33 +272,79 @@ class TestCloudApi(unittest.TestCase):
             "BUY", strong_bar, ichi, {"adx": 28.69, "atr15": 1.0, "plus_di": 30.0, "minus_di": 12.0}, 70.0, smc
         )
         self.assertEqual(good_b_plus["cycle_status"], "B+_BUY")
+        self.assertTrue(good_b_plus["runner_clear"])
+        self.assertGreater(good_b_plus["tp3_est"], good_b_plus["tp2_est"])
+        self.assertGreater(good_b_plus["tp4_est"], good_b_plus["tp3_est"])
 
-        msg, _ = cloud_main._format_signal_ticket(
-            {
-                "status": "A+_BUY",
-                "score": 100,
-                "name": "Jump 75 Index",
-                "symbol": "DERIV:JUMP_75_INDEX",
-                "deriv_code": "JD75",
-                "closed_bar_utc": "04:30 UTC",
-                "entry_est": 3950.0,
-                "live_price": 3951.0,
-                "sl_est": 3920.0,
-                "tp1_est": 4010.0,
-                "tp2_est": 4025.0,
-                "kumo_state": "ABOVE_KUMO",
-                "adx": 32.0,
-                "rsi_1h": 58.0,
-                "rr_struct": 2.5,
-                "trigger_kind": "BOS_20",
-                "extension_atr": 0.06,
-                "suggested_lot_2usd": 0.06,
-                "est_risk_at_suggested_lot": 1.8,
-                "min_lot_risk_usd": 0.3,
-            }
+        blocked_smc = dict(smc)
+        blocked_smc["bear_fvgs"] = [{"bottom": 111.0, "top": 112.0}]  # risk=2.0 -> room=5.0 -> 2.5R (<3.5R)
+        blocked_runner = _evaluate_direction(
+            "BUY", strong_bar, ichi, {"adx": 35.0, "atr15": 1.0, "plus_di": 30.0, "minus_di": 12.0}, 60.0, blocked_smc
         )
+        self.assertFalse(blocked_runner["runner_clear"])
+
+        base_ticket = {
+            "status": "A+_BUY",
+            "score": 100,
+            "name": "Jump 75 Index",
+            "symbol": "DERIV:JUMP_75_INDEX",
+            "deriv_code": "JD75",
+            "closed_bar_utc": "04:30 UTC",
+            "entry_est": 3950.0,
+            "live_price": 3951.0,
+            "sl_est": 3920.0,
+            "tp1_est": 4010.0,
+            "tp2_est": 4025.0,
+            "tp3_est": 4055.0,
+            "tp4_est": 4100.0,
+            "runner_ok": True,
+            "kumo_state": "ABOVE_KUMO",
+            "adx": 34.5,
+            "rsi_1h": 58.0,
+            "rr_struct": 2.5,
+            "trigger_kind": "BOS_20",
+            "extension_atr": 0.06,
+            "suggested_lot_2usd": 0.06,
+            "est_risk_at_suggested_lot": 1.8,
+            "min_lot_risk_usd": 0.3,
+        }
+        msg, _ = cloud_main._format_signal_ticket(base_ticket)
         self.assertIn("Lot conseillé ($2)", msg)
         self.assertIn("0.06", msg)
+        self.assertIn("Zone Runner", msg)
+        self.assertIn("4055.0", msg)
+        self.assertIn("4100.0", msg)
+
+        no_runner_ticket = dict(base_ticket, runner_ok=False)
+        msg_no_runner, _ = cloud_main._format_signal_ticket(no_runner_ticket)
+        self.assertNotIn("Zone Runner", msg_no_runner)
+
+    def test_stats_paliers_recompenses(self) -> None:
+        stats_msg = cloud_main._format_stats_message(
+            {
+                "account_name": "Prop-Firm $10",
+                "equity_usd": 25.0,
+                "net_pnl_usd": 15.0,
+                "cum_r": 7.5,
+                "bullets_left": 12,
+                "guardrail_status": "OK",
+                "closed_count": 4,
+                "wins": 3,
+                "losses": 1,
+                "be": 0,
+                "win_rate": 75.0,
+                "profit_factor": 6.0,
+                "expectancy_r": 1.88,
+                "open_trades_count": 0,
+                "warnings": [],
+            }
+        )
+        self.assertIn("Paliers", stats_msg)
+        self.assertIn("✅$20 · 🔒$40 · 🔒$60 · 🔒$100", stats_msg)
+        self.assertIn("Prochain objectif ($40)", stats_msg)
+        self.assertIn("25%", stats_msg)
+        self.assertIn("$15.00", stats_msg)
+        self.assertIn("7.5R", stats_msg)
 
 
 if __name__ == "__main__":
