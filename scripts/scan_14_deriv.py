@@ -570,8 +570,6 @@ def _evaluate_direction(
         ]
         if not clean_bos_20 and smc["swing_high_20"] > c + 0.05 * atr:
             obstacles.append(smc["swing_high_20"])
-        if not obstacles and smc["session_high_180"] > c + 0.05 * atr:
-            obstacles.append(smc["session_high_180"])
         obstacle = min(obstacles) if obstacles else (c + 2.5 * risk)
         room = max(obstacle - c, 0.0)
     else:
@@ -583,8 +581,6 @@ def _evaluate_direction(
         ]
         if not clean_bos_20 and smc["swing_low_20"] < c - 0.05 * atr:
             obstacles.append(smc["swing_low_20"])
-        if not obstacles and smc["session_low_180"] < c - 0.05 * atr:
-            obstacles.append(smc["session_low_180"])
         obstacle = max(obstacles) if obstacles else (c - 2.5 * risk)
         room = max(c - obstacle, 0.0)
 
