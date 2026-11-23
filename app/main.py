@@ -149,7 +149,11 @@ def _format_radar_summary(payload: dict[str, Any], header_label: str = "RADAR CL
         rsi = f"{r['rsi_1h']:.0f}" if r.get("rsi_1h") is not None else "N/D"
         rr = f"{r['rr_struct']:.1f}" if r.get("rr_struct") is not None else "N/D"
         note = html.escape(str(r.get("pre_stage_watch") or r.get("note") or ""))[:95]
-        lines.append(f"{em} <b>{st}</b> <code>{code}</code> ({r.get('score')}) | Prix <code>{r.get('closed_price')}</code> | ADX {adx} | RSI1h {rsi} | R:R {rr}")
+        live_p = r.get("live_price") if r.get("live_price") is not None else "N/D"
+        closed_p = r.get("closed_price") if r.get("closed_price") is not None else "N/D"
+        lines.append(
+            f"{em} <b>{st}</b> <code>{code}</code> ({r.get('score')}) | Live <code>{live_p}</code> (Fermé <code>{closed_p}</code>) | ADX {adx} | RSI1h {rsi} | R:R {rr}"
+        )
         if st in ("A+_BUY", "A+_SELL", "B+_BUY", "B+_SELL", "PULLBACK") and note:
             lines.append(f"   ↳ <i>{note}</i>")
     return "\n".join(lines)
@@ -319,8 +323,10 @@ async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tup
         buttons = []
         for r in interesting:
             note = html.escape(str(r.get("pre_stage_watch") or r.get("note") or ""))
+            live_p = r.get("live_price") if r.get("live_price") is not None else "N/D"
+            closed_p = r.get("closed_price") if r.get("closed_price") is not None else "N/D"
             lines.append(
-                f"• <b>{r['status']}</b> <code>{html.escape(r['deriv_code'])}</code> ({r['score']}) | Fermé <code>{r['closed_price']}</code> | ADX {r.get('adx')} | RSI1h {fmt_num(r.get('rsi_1h'), 0)} | R:R {fmt_num(r.get('rr_struct'), 1)}\n  ↳ <i>{note}</i>"
+                f"• <b>{r['status']}</b> <code>{html.escape(r['deriv_code'])}</code> ({r['score']}) | Live <code>{live_p}</code> (Fermé <code>{closed_p}</code>) | ADX {r.get('adx')} | RSI1h {fmt_num(r.get('rsi_1h'), 0)} | R:R {fmt_num(r.get('rr_struct'), 1)}\n  ↳ <i>{note}</i>"
             )
             if len(buttons) < 3:
                 buttons.append([{"text": f"📈 TradingView : {r['deriv_code']}", "url": tv_chart_url(r["symbol"])}])
@@ -492,7 +498,7 @@ async def dashboard_page() -> HTMLResponse:
   <div class="tbl-wrap">
     <table>
       <thead>
-        <tr><th>Statut</th><th>Indice</th><th>Prix Fermé</th><th>Nuage</th><th>ADX</th><th>RSI 1h</th><th>R:R</th><th>SL / TP1</th><th>Note / Zone</th><th>Graphique</th></tr>
+        <tr><th>Statut</th><th>Indice</th><th>Live / Fermé</th><th>Nuage</th><th>ADX</th><th>RSI 1h</th><th>R:R</th><th>SL / TP1</th><th>Note / Zone</th><th>Graphique</th></tr>
       </thead>
       <tbody id="rows"><tr><td colspan="10">Connexion WebSocket...</td></tr></tbody>
     </table>
@@ -529,7 +535,7 @@ async function loadLive() {
       tr.innerHTML = `
         <td><span class="${badgeClass(r.status)}">${r.status} (${r.score})</span></td>
         <td><b>${r.name}</b><br><small style="color:#8fa3bf">${r.deriv_code}</small></td>
-        <td>${r.closed_price ?? 'N/D'}</td>
+        <td><b>${r.live_price ?? 'N/D'}</b><br><small style="color:#8fa3bf">Fermé: ${r.closed_price ?? 'N/D'}</small></td>
         <td>${r.kumo_state ?? 'N/D'}</td>
         <td>${r.adx != null ? r.adx.toFixed(1) : 'N/D'}</td>
         <td>${r.rsi_1h != null ? Math.round(r.rsi_1h) : 'N/D'}</td>

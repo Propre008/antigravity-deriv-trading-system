@@ -44,11 +44,42 @@ class TestCloudApi(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertTrue(res.json()["ok"])
 
+        dash = self.client.get("/")
+        self.assertEqual(dash.status_code, 200)
+        self.assertIn("Live / Fermé", dash.text)
+
         unauth_scan = self.client.get("/api/scan")
         self.assertEqual(unauth_scan.status_code, 401)
 
         unauth_tg = self.client.post("/api/telegram", json={"message": {"text": "/start"}})
         self.assertEqual(unauth_tg.status_code, 403)
+
+    def test_radar_summary_shows_live_and_closed_prices(self) -> None:
+        sample = {
+            "scan_utc": "2026-11-23 03:30:00 UTC",
+            "symbols_fetched": 14,
+            "elapsed_s": 0.42,
+            "a_plus_count": 0,
+            "b_plus_count": 0,
+            "pullback_count": 1,
+            "watch_count": 0,
+            "results": [
+                {
+                    "deriv_code": "R_50",
+                    "status": "PULLBACK",
+                    "score": 84,
+                    "closed_price": 79.0003,
+                    "live_price": 79.0668,
+                    "adx": 32.1,
+                    "rsi_1h": 61.0,
+                    "rr_struct": 1.2,
+                    "pre_stage_watch": "Rebond FVG",
+                }
+            ],
+        }
+        txt = cloud_main._format_radar_summary(sample)
+        self.assertIn("Live <code>79.0668</code>", txt)
+        self.assertIn("(Fermé <code>79.0003</code>)", txt)
 
     def test_telegram_journal_commands_open_stats_close(self) -> None:
         with patch.object(cloud_main, "send_telegram_message", new=AsyncMock(return_value=True)) as mocked_send:
