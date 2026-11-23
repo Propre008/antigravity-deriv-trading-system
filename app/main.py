@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import os
 import secrets
 import time
@@ -11,11 +12,17 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
+from app.chart_renderer import render_chart_png
 from app.storage import CloudStateStore
 from scripts.journal import fmt_num, fmt_signed
-from scripts.scan_14_deriv import load_verified_deriv_watchlist, run_once_async
+from scripts.scan_14_deriv import (
+    fetch_all_market_data,
+    load_verified_deriv_watchlist,
+    prepare_chart_bundle,
+    run_once_async,
+)
 
 app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.3.0")
 store = CloudStateStore()
@@ -93,6 +100,34 @@ async def send_telegram_message(
 
     async with httpx.AsyncClient(timeout=12.0) as client:
         resp = await client.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload)
+        resp.raise_for_status()
+        return bool(resp.json().get("ok"))
+
+
+async def send_telegram_photo(
+    chat_id: str | int,
+    photo_bytes: bytes,
+    caption: str = "",
+    filename: str = "chart.png",
+    reply_markup: dict[str, Any] | None = None,
+) -> bool:
+    token = _env("TELEGRAM_BOT_TOKEN")
+    if not token:
+        return False
+    data: dict[str, Any] = {
+        "chat_id": str(chat_id),
+        "caption": caption[:1024],
+        "parse_mode": "HTML",
+    }
+    if reply_markup:
+        data["reply_markup"] = json.dumps(reply_markup)
+
+    async with httpx.AsyncClient(timeout=18.0) as client:
+        resp = await client.post(
+            f"https://api.telegram.org/bot{token}/sendPhoto",
+            data=data,
+            files={"photo": (filename, photo_bytes, "image/png")},
+        )
         resp.raise_for_status()
         return bool(resp.json().get("ok"))
 
@@ -211,19 +246,35 @@ async def api_live() -> dict[str, Any]:
     }
 
 
+@app.get("/api/chart.png")
+async def api_chart_png(symbol: str = Query(..., description="Deriv code ou symbole TradingView")) -> Response:
+    watchlist = load_verified_deriv_watchlist()
+    item = _resolve_watchlist_item(symbol, watchlist)
+    if not item:
+        raise HTTPException(status_code=404, detail=f"Indice inconnu: {symbol}")
+    raw = await fetch_all_market_data([item])
+    bundle = prepare_chart_bundle(item, raw.get((item["symbol"], "5"), []), raw.get((item["symbol"], "60"), []))
+    png_bytes = render_chart_png(bundle)
+    return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/scan")
 async def api_scan(
     key: str | None = Query(default=None),
     force_test: int = Query(default=0),
+    force_chart: int = Query(default=0),
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
     _check_cron_auth(key, authorization)
     watchlist = load_verified_deriv_watchlist()
-    payload = await run_once_async(watchlist, persist=False)
+    payload = await run_once_async(watchlist, persist=False, return_raw=True)
+    raw_data = payload.pop("_raw_data", {})
+    by_symbol = {item["symbol"]: item for item in watchlist}
     chat_id = _env("TELEGRAM_CHAT_ID")
     now_ts = time.time()
     alerts_sent: list[dict[str, Any]] = []
     telegram_test_sent = False
+    telegram_chart_sent = False
 
     if force_test == 1 and chat_id:
         report = _format_radar_summary(payload, header_label="TEST LIVE VERCEL → TELEGRAM OK ✅")
@@ -234,6 +285,17 @@ async def api_scan(
             else None
         )
         telegram_test_sent = await send_telegram_message(chat_id, report, reply_markup=markup)
+
+    if force_chart == 1 and chat_id and payload["results"]:
+        top_row = payload["results"][0]
+        item = by_symbol.get(top_row["symbol"])
+        if item:
+            bundle = prepare_chart_bundle(item, raw_data.get((item["symbol"], "5"), []), raw_data.get((item["symbol"], "60"), []))
+            png_bytes = render_chart_png(bundle)
+            caption, markup = _format_chart_card(bundle["analysis"], title_prefix="🖼️ CAPTURE LIVE CLOUD")
+            telegram_chart_sent = await send_telegram_photo(
+                chat_id, png_bytes, caption=caption, filename=f"{top_row['deriv_code']}_5m.png", reply_markup=markup
+            )
 
     fresh_candidates = [
         h
@@ -254,7 +316,25 @@ async def api_scan(
             if dedup_key in sent_set:
                 continue
             msg, markup = _format_signal_ticket(hit)
-            ok = await send_telegram_message(chat_id, msg, reply_markup=markup)
+            ok = False
+            item = by_symbol.get(hit["symbol"])
+            if item and raw_data:
+                try:
+                    bundle = prepare_chart_bundle(
+                        item, raw_data.get((item["symbol"], "5"), []), raw_data.get((item["symbol"], "60"), [])
+                    )
+                    png_bytes = render_chart_png(bundle)
+                    ok = await send_telegram_photo(
+                        chat_id,
+                        png_bytes,
+                        caption=msg,
+                        filename=f"{hit['deriv_code']}_{hit['status']}.png",
+                        reply_markup=markup,
+                    )
+                except Exception:
+                    ok = False
+            if not ok:
+                ok = await send_telegram_message(chat_id, msg, reply_markup=markup)
             if ok:
                 sent_keys.append(dedup_key)
                 sent_set.add(dedup_key)
@@ -278,6 +358,7 @@ async def api_scan(
             "pullback_count": payload["pullback_count"],
             "alerts_sent": alerts_sent,
             "telegram_test_sent": telegram_test_sent,
+            "telegram_chart_sent": telegram_chart_sent,
             "top": {
                 "deriv_code": top_row.get("deriv_code"),
                 "status": top_row.get("status"),
@@ -285,6 +366,23 @@ async def api_scan(
             },
         }
     )
+
+
+def _format_chart_card(r: dict[str, Any], title_prefix: str = "📊") -> tuple[str, dict[str, Any]]:
+    """Format concise <=1024-char Telegram photo caption + TradingView link button."""
+    if str(r.get("status", "")).startswith(("A+", "B+")):
+        return _format_signal_ticket(r)
+    msg = (
+        f"{html.escape(title_prefix)} <b>{html.escape(str(r['name']))}</b> (<code>{html.escape(str(r['deriv_code']))}</code>)\n"
+        f"• <b>Statut :</b> <b>{html.escape(str(r['status']))}</b> ({r['score']}/100)\n"
+        f"• <b>Prix Live :</b> <code>{r.get('live_price')}</code> | <b>Fermé ({html.escape(str(r.get('closed_bar_utc', 'N/D')))}):</b> <code>{r.get('closed_price')}</code>\n"
+        f"• <b>Nuage :</b> {html.escape(str(r.get('kumo_state')))} | Tenkan <code>{r.get('tenkan')}</code> | Kijun <code>{r.get('kijun')}</code>\n"
+        f"• <b>ADX :</b> <code>{r.get('adx')}</code> | <b>RSI 1h :</b> <code>{r.get('rsi_1h')}</code> | <b>R:R :</b> <code>{r.get('rr_struct')}</code>\n"
+        f"• <b>SL est. :</b> <code>{r.get('sl_est')}</code> | <b>TP1 :</b> <code>{r.get('tp1_est')}</code> | <b>TP2 :</b> <code>{r.get('tp2_est')}</code>\n"
+        f"• <b>Diagnostic :</b> <i>{html.escape(str(r.get('pre_stage_watch') or r.get('note') or ''))}</i>"
+    )
+    markup = {"inline_keyboard": [[{"text": f"📈 Ouvrir {r['deriv_code']} sur TradingView", "url": tv_chart_url(r["symbol"])}]]}
+    return msg[:1024], markup
 
 
 async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tuple[str, dict[str, Any] | None]:
@@ -338,19 +436,9 @@ async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tup
         item = _resolve_watchlist_item(args[0], watchlist)
         if not item:
             return f"❌ Indice inconnu : <code>{html.escape(args[0])}</code>. Tape /help pour la liste des 14 codes.", None
-        payload = await run_once_async([item], persist=False)
-        r = payload["results"][0]
-        msg = (
-            f"📊 <b>{html.escape(r['name'])}</b> (<code>{html.escape(r['deriv_code'])}</code>)\n"
-            f"• <b>Statut :</b> <b>{r['status']}</b> ({r['score']}/100)\n"
-            f"• <b>Prix fermé ({r.get('closed_bar_utc', 'N/D')}) :</b> <code>{r.get('closed_price')}</code> (Live <code>{r.get('live_price')}</code>)\n"
-            f"• <b>Nuage Kumo :</b> {html.escape(str(r.get('kumo_state')))} | Tenkan <code>{r.get('tenkan')}</code> | Kijun <code>{r.get('kijun')}</code>\n"
-            f"• <b>ADX :</b> <code>{r.get('adx')}</code> | <b>RSI 1h :</b> <code>{r.get('rsi_1h')}</code> | <b>R:R :</b> <code>{r.get('rr_struct')}</code>\n"
-            f"• <b>SL est. :</b> <code>{r.get('sl_est')}</code> | <b>TP1 :</b> <code>{r.get('tp1_est')}</code> | <b>TP2 :</b> <code>{r.get('tp2_est')}</code>\n"
-            f"• <b>Diagnostic :</b> <i>{html.escape(str(r.get('note', '')))}</i>"
-        )
-        markup = {"inline_keyboard": [[{"text": f"📈 Ouvrir {r['deriv_code']} sur TradingView", "url": tv_chart_url(r["symbol"])}]]}
-        return msg, markup
+        raw = await fetch_all_market_data([item])
+        bundle = prepare_chart_bundle(item, raw.get((item["symbol"], "5"), []), raw.get((item["symbol"], "60"), []))
+        return _format_chart_card(bundle["analysis"])
 
     if cmd == "/stats":
         stats = await store.get_stats()
@@ -437,6 +525,31 @@ async def api_telegram(
     allowed_chat = _env("TELEGRAM_CHAT_ID")
     if allowed_chat and chat_id != allowed_chat:
         return JSONResponse({"ok": True, "ignored": "unauthorized_chat"})
+
+    parts = message["text"].strip().split()
+    cmd = parts[0].split("@")[0].lower() if parts else ""
+    args = parts[1:]
+    if cmd == "/chart" and args:
+        item = _resolve_watchlist_item(args[0], load_verified_deriv_watchlist())
+        if item:
+            raw = await fetch_all_market_data([item])
+            bundle = prepare_chart_bundle(item, raw.get((item["symbol"], "5"), []), raw.get((item["symbol"], "60"), []))
+            caption, markup = _format_chart_card(bundle["analysis"])
+            try:
+                png_bytes = render_chart_png(bundle)
+                ok = await send_telegram_photo(
+                    chat_id,
+                    png_bytes,
+                    caption=caption,
+                    filename=f"{item['deriv_code']}_5m.png",
+                    reply_markup=markup,
+                )
+                if ok:
+                    return JSONResponse({"ok": True, "photo": True})
+            except Exception:
+                pass
+            await send_telegram_message(chat_id, caption, reply_markup=markup)
+            return JSONResponse({"ok": True, "photo": False})
 
     reply_text, markup = await _handle_telegram_command(chat_id, message["text"], _base_app_url(request))
     await send_telegram_message(chat_id, reply_text, reply_markup=markup)
@@ -542,7 +655,7 @@ async function loadLive() {
         <td>${r.rr_struct != null ? r.rr_struct.toFixed(1) : 'N/D'}</td>
         <td><small>${sltp}</small></td>
         <td class="note">${note}</td>
-        <td><a class="tv" href="${r.tv_url}" target="_blank" rel="noopener">📈 Ouvrir</a></td>`;
+        <td><a class="tv" href="/api/chart.png?symbol=${encodeURIComponent(r.deriv_code)}" target="_blank" rel="noopener">🖼️ PNG</a> · <a class="tv" href="${r.tv_url}" target="_blank" rel="noopener">📈 TV</a></td>`;
       tb.appendChild(tr);
     }
   } catch (err) {

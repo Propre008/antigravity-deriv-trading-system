@@ -261,6 +261,36 @@ def _donchian_mid(bars: list[dict[str, float]], end_idx: int, length: int) -> fl
     return (max(b["high"] for b in window) + min(b["low"] for b in window)) / 2.0
 
 
+def compute_ichimoku_series(bars: list[dict[str, float]], future_bars: int = 15) -> dict[str, list[float | None]]:
+    """Compute historical Tenkan/Kijun and forward-shifted Kumo Span A/B series."""
+    n = len(bars)
+    tenkan_s: list[float | None] = [None] * n
+    kijun_s: list[float | None] = [None] * n
+    total = n + max(0, future_bars)
+    span_a_s: list[float | None] = [None] * total
+    span_b_s: list[float | None] = [None] * total
+
+    for i in range(n):
+        tenkan_s[i] = _donchian_mid(bars, i, 9)
+        kijun_s[i] = _donchian_mid(bars, i, 26)
+
+    for j in range(total):
+        cloud_idx = j - 25
+        if 0 <= cloud_idx < n:
+            span_a_s[j] = (_donchian_mid(bars, cloud_idx, 9) + _donchian_mid(bars, cloud_idx, 26)) / 2.0
+            span_b_s[j] = _donchian_mid(bars, cloud_idx, 52)
+        elif cloud_idx < 0 and n > 0:
+            span_a_s[j] = (_donchian_mid(bars, 0, 9) + _donchian_mid(bars, 0, 26)) / 2.0
+            span_b_s[j] = _donchian_mid(bars, 0, 52)
+
+    return {
+        "tenkan": tenkan_s,
+        "kijun": kijun_s,
+        "span_a": span_a_s,
+        "span_b": span_b_s,
+    }
+
+
 def compute_ichimoku(bars: list[dict[str, float]]) -> dict[str, Any]:
     """Compute Ichimoku (9, 26, 52, 26) at the last closed bar (`len - 1`)."""
     c = len(bars) - 1
@@ -578,14 +608,14 @@ def _fmt_num(val: float | None, prec: int) -> str:
     return f"{val:.{prec}f}" if val is not None else "N/D"
 
 
-def analyze_symbol(
+def _analyze_with_context(
     meta: dict[str, Any],
     bars_5m: list[dict[str, float]],
     bars_60m: list[dict[str, float]],
-) -> dict[str, Any]:
-    """Run v2.1 closed-candle 5m + 1h evaluation for one symbol with strict N/D."""
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Evaluate closed 5m + 1h bars and optionally return internal series context for chart rendering."""
     if len(bars_5m) < 90 or len(bars_60m) < 12:
-        return {
+        empty_result = {
             "rank": meta.get("rank"),
             "name": meta["name"],
             "symbol": meta["symbol"],
@@ -600,6 +630,7 @@ def analyze_symbol(
             "rr_struct": None,
             "note": "Données insuffisantes (N/D)",
         }
+        return empty_result, None
 
     closed_5m = bars_5m[:-1]
     live_5m = bars_5m[-1]
@@ -671,7 +702,7 @@ def analyze_symbol(
         note = ", ".join(reasons)
 
     closed_ts = datetime.fromtimestamp(closed_bar["ts"], tz=timezone.utc).strftime("%H:%M UTC")
-    return {
+    analysis = {
         "rank": meta.get("rank"),
         "name": meta["name"],
         "symbol": meta["symbol"],
@@ -702,11 +733,85 @@ def analyze_symbol(
         "pre_stage_watch": pre_stage_watch,
         "candle_ok": best["candle_ok"],
         "trigger_kind": best["trigger_kind"],
+        "precision": prec,
         "note": note,
+    }
+    ctx = {
+        "closed_5m": closed_5m,
+        "live_5m": live_5m,
+        "ichi": ichi,
+        "smc": smc,
+    }
+    return analysis, ctx
+
+
+def analyze_symbol(
+    meta: dict[str, Any],
+    bars_5m: list[dict[str, float]],
+    bars_60m: list[dict[str, float]],
+) -> dict[str, Any]:
+    """Run v2.3 closed-candle 5m + 1h evaluation for one symbol with strict N/D."""
+    analysis, _ = _analyze_with_context(meta, bars_5m, bars_60m)
+    return analysis
+
+
+def prepare_chart_bundle(
+    meta: dict[str, Any],
+    bars_5m: list[dict[str, float]],
+    bars_60m: list[dict[str, float]],
+    bars_to_show: int = 72,
+    future_bars: int = 16,
+) -> dict[str, Any]:
+    """Build bars, Ichimoku cloud series, and 50h SMC zones ready for PNG rendering."""
+    analysis, ctx = _analyze_with_context(meta, bars_5m, bars_60m)
+    if ctx is None:
+        return {"analysis": analysis, "bars": [], "tenkan": [], "kijun": [], "span_a": [], "span_b": [], "zones": {}}
+
+    closed_5m = ctx["closed_5m"]
+    live_5m = ctx["live_5m"]
+    n_closed = len(closed_5m)
+    start_idx = max(0, n_closed - max(20, bars_to_show))
+
+    series = compute_ichimoku_series(closed_5m, future_bars=future_bars)
+    vis_closed = closed_5m[start_idx:]
+    visible_bars = [dict(b, is_live=False) for b in vis_closed]
+    visible_bars.append(dict(live_5m, is_live=True))
+
+    # Map FVG & OB indices into visible chart column coordinates (0 = first visible bar)
+    smc = ctx["smc"]
+    def _clip_zones(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out = []
+        for z in items:
+            out.append({
+                "bottom": z["bottom"],
+                "top": z["top"],
+                "start_col": max(0, int(z["idx"]) - start_idx),
+            })
+        return out
+
+    return {
+        "analysis": analysis,
+        "bars": visible_bars,
+        "closed_count": len(vis_closed),
+        "future_bars": future_bars,
+        "tenkan": series["tenkan"][start_idx:],
+        "kijun": series["kijun"][start_idx:],
+        "span_a": series["span_a"][start_idx:],
+        "span_b": series["span_b"][start_idx:],
+        "zones": {
+            "bull_fvgs": _clip_zones(smc["bull_fvgs"]),
+            "bear_fvgs": _clip_zones(smc["bear_fvgs"]),
+            "bull_obs": _clip_zones(smc["bull_obs"]),
+            "bear_obs": _clip_zones(smc["bear_obs"]),
+        },
     }
 
 
-async def run_once_async(watchlist: list[dict[str, Any]], persist: bool = True) -> dict[str, Any]:
+async def run_once_async(
+    watchlist: list[dict[str, Any]],
+    persist: bool = True,
+    return_raw: bool = False,
+) -> dict[str, Any]:
     """Execute one full 14-symbol scan asynchronously (safe inside FastAPI/Vercel)."""
     t0 = time.monotonic()
     raw_data = await fetch_all_market_data(watchlist)
@@ -731,7 +836,7 @@ async def run_once_async(watchlist: list[dict[str, Any]], persist: bool = True) 
     pullbacks = [r for r in results if r["status"] == "PULLBACK"]
     watches = [r for r in results if r["status"] == "WATCH"]
 
-    payload = {
+    payload: dict[str, Any] = {
         "scanner_version": "v2.3",
         "scan_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "elapsed_s": elapsed,
@@ -747,6 +852,8 @@ async def run_once_async(watchlist: list[dict[str, Any]], persist: bool = True) 
     if persist:
         OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
         OUTPUT_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    if return_raw:
+        payload["_raw_data"] = raw_data
     return payload
 
 
