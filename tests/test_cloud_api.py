@@ -216,6 +216,81 @@ class TestCloudApi(unittest.TestCase):
             self.assertTrue(sent_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
             self.assertIn("Volatility 50 Index", mocked_photo.await_args.kwargs["caption"])
 
+    def test_v24_strict_adx_bos_body_and_min_lot_risk_filter(self) -> None:
+        from scripts.scan_14_deriv import _evaluate_direction, compute_lot_risk
+
+        step_risk = compute_lot_risk({"deriv_code": "STEP_INDEX"}, 7331.6, 7325.72)
+        self.assertEqual(step_risk["min_lot_risk_usd"], 5.88)
+        self.assertFalse(step_risk["risk_ok_2usd"])
+
+        jd75_risk = compute_lot_risk({"deriv_code": "JD75"}, 3950.0, 3920.0)
+        self.assertEqual(jd75_risk["min_lot_risk_usd"], 0.3)
+        self.assertTrue(jd75_risk["risk_ok_2usd"])
+        self.assertEqual(jd75_risk["suggested_lot_2usd"], 0.06)
+        self.assertEqual(jd75_risk["est_risk_at_suggested_lot"], 1.8)
+
+        ichi = {"state": "ABOVE_KUMO", "tenkan": 102.0, "kijun": 100.0, "tk_bull": True, "tk_bear": False}
+        smc = {
+            "bull_fvgs": [],
+            "bear_fvgs": [],
+            "bull_obs": [],
+            "bear_obs": [],
+            "nearest_bull_fvg": None,
+            "nearest_bear_fvg": None,
+            "prior_high_20": 105.0,
+            "prior_low_20": 95.0,
+            "int_high_5": 104.0,
+            "int_low_5": 98.0,
+            "swing_high_20": 106.0,
+            "swing_low_20": 95.0,
+            "session_high_180": 106.0,
+            "session_low_180": 95.0,
+        }
+        strong_bar = {"open": 104.2, "high": 106.2, "low": 104.0, "close": 106.0}
+        weak_bos_bar = {"open": 105.0, "high": 106.2, "low": 103.0, "close": 106.0}  # body=1.0 / range=3.2 = 31% < 40%
+
+        low_adx = _evaluate_direction(
+            "BUY", strong_bar, ichi, {"adx": 21.63, "atr15": 1.0, "plus_di": 30.0, "minus_di": 12.0}, 60.0, smc
+        )
+        self.assertEqual(low_adx["cycle_status"], "WATCH")
+
+        weak_bos = _evaluate_direction(
+            "BUY", weak_bos_bar, ichi, {"adx": 28.0, "atr15": 1.0, "plus_di": 30.0, "minus_di": 12.0}, 60.0, smc
+        )
+        self.assertNotIn(weak_bos["trigger_kind"], ("BOS_20", "BOS_5"))
+
+        good_b_plus = _evaluate_direction(
+            "BUY", strong_bar, ichi, {"adx": 28.69, "atr15": 1.0, "plus_di": 30.0, "minus_di": 12.0}, 70.0, smc
+        )
+        self.assertEqual(good_b_plus["cycle_status"], "B+_BUY")
+
+        msg, _ = cloud_main._format_signal_ticket(
+            {
+                "status": "A+_BUY",
+                "score": 100,
+                "name": "Jump 75 Index",
+                "symbol": "DERIV:JUMP_75_INDEX",
+                "deriv_code": "JD75",
+                "closed_bar_utc": "04:30 UTC",
+                "entry_est": 3950.0,
+                "live_price": 3951.0,
+                "sl_est": 3920.0,
+                "tp1_est": 4010.0,
+                "tp2_est": 4025.0,
+                "kumo_state": "ABOVE_KUMO",
+                "adx": 32.0,
+                "rsi_1h": 58.0,
+                "rr_struct": 2.5,
+                "trigger_kind": "BOS_20",
+                "extension_atr": 0.06,
+                "suggested_lot_2usd": 0.06,
+                "est_risk_at_suggested_lot": 1.8,
+                "min_lot_risk_usd": 0.3,
+            }
+        )
+        self.assertIn("Lot conseillé ($2)", msg)
+        self.assertIn("0.06", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

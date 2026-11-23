@@ -43,22 +43,77 @@ WATCHLIST_PATH = LOCAL_WATCHLIST_PATH if LOCAL_WATCHLIST_PATH.exists() else HOME
 OUTPUT_PATH = ROOT_DIR / "data" / "latest_scan_14.json"
 WATCHER_LOG_PATH = ROOT_DIR / "data" / "watcher.log"
 
+MAX_MIN_LOT_RISK_USD = 2.50
+TARGET_RISK_USD = 2.00
+
 FALLBACK_WATCHLIST = [
-    {"rank": 1, "name": "Volatility 50 (1s) Index", "symbol": "DERIV:VOLATILITY_50_1S_INDEX", "deriv_code": "1HZ50V"},
-    {"rank": 2, "name": "Volatility 100 Index", "symbol": "DERIV:VOLATILITY_100_INDEX", "deriv_code": "R_100"},
-    {"rank": 3, "name": "Step Index", "symbol": "DERIV:STEP_INDEX", "deriv_code": "STEP_INDEX"},
-    {"rank": 4, "name": "Volatility 10 (1s) Index", "symbol": "DERIV:VOLATILITY_10_1S_INDEX", "deriv_code": "1HZ10V"},
-    {"rank": 5, "name": "Volatility 15 (1s) Index", "symbol": "DERIV:VOLATILITY_15_1S_INDEX", "deriv_code": "1HZ15V"},
-    {"rank": 6, "name": "Volatility 30 (1s) Index", "symbol": "DERIV:VOLATILITY_30_1S_INDEX", "deriv_code": "1HZ30V"},
-    {"rank": 7, "name": "Volatility 25 Index", "symbol": "DERIV:VOLATILITY_25_INDEX", "deriv_code": "R_25"},
-    {"rank": 8, "name": "Volatility 75 Index", "symbol": "DERIV:VOLATILITY_75_INDEX", "deriv_code": "R_75"},
-    {"rank": 9, "name": "Volatility 10 Index", "symbol": "DERIV:VOLATILITY_10_INDEX", "deriv_code": "R_10"},
-    {"rank": 10, "name": "Volatility 50 Index", "symbol": "DERIV:VOLATILITY_50_INDEX", "deriv_code": "R_50"},
-    {"rank": 11, "name": "Volatility 75 (1s) Index", "symbol": "DERIV:VOLATILITY_75_1S_INDEX", "deriv_code": "1HZ75V"},
-    {"rank": 12, "name": "Jump 10 Index", "symbol": "DERIV:JUMP_10_INDEX", "deriv_code": "JD10"},
-    {"rank": 13, "name": "Jump 75 Index", "symbol": "DERIV:JUMP_75_INDEX", "deriv_code": "JD75"},
-    {"rank": 14, "name": "Jump 100 Index", "symbol": "DERIV:JUMP_100_INDEX", "deriv_code": "JD100"},
+    {"rank": 1, "name": "Volatility 50 (1s) Index", "symbol": "DERIV:VOLATILITY_50_1S_INDEX", "deriv_code": "1HZ50V", "min_lot": 0.005, "contract_size": 1.0},
+    {"rank": 2, "name": "Volatility 100 Index", "symbol": "DERIV:VOLATILITY_100_INDEX", "deriv_code": "R_100", "min_lot": 1.0, "contract_size": 1.0},
+    {"rank": 3, "name": "Step Index", "symbol": "DERIV:STEP_INDEX", "deriv_code": "STEP_INDEX", "min_lot": 0.1, "contract_size": 10.0},
+    {"rank": 4, "name": "Volatility 10 (1s) Index", "symbol": "DERIV:VOLATILITY_10_1S_INDEX", "deriv_code": "1HZ10V", "min_lot": 0.5, "contract_size": 1.0},
+    {"rank": 5, "name": "Volatility 15 (1s) Index", "symbol": "DERIV:VOLATILITY_15_1S_INDEX", "deriv_code": "1HZ15V", "min_lot": 0.2, "contract_size": 1.0},
+    {"rank": 6, "name": "Volatility 30 (1s) Index", "symbol": "DERIV:VOLATILITY_30_1S_INDEX", "deriv_code": "1HZ30V", "min_lot": 0.2, "contract_size": 1.0},
+    {"rank": 7, "name": "Volatility 25 Index", "symbol": "DERIV:VOLATILITY_25_INDEX", "deriv_code": "R_25", "min_lot": 0.5, "contract_size": 1.0},
+    {"rank": 8, "name": "Volatility 75 Index", "symbol": "DERIV:VOLATILITY_75_INDEX", "deriv_code": "R_75", "min_lot": 0.01, "contract_size": 1.0},
+    {"rank": 9, "name": "Volatility 10 Index", "symbol": "DERIV:VOLATILITY_10_INDEX", "deriv_code": "R_10", "min_lot": 0.5, "contract_size": 1.0},
+    {"rank": 10, "name": "Volatility 50 Index", "symbol": "DERIV:VOLATILITY_50_INDEX", "deriv_code": "R_50", "min_lot": 4.0, "contract_size": 1.0},
+    {"rank": 11, "name": "Volatility 75 (1s) Index", "symbol": "DERIV:VOLATILITY_75_1S_INDEX", "deriv_code": "1HZ75V", "min_lot": 0.05, "contract_size": 1.0},
+    {"rank": 12, "name": "Jump 10 Index", "symbol": "DERIV:JUMP_10_INDEX", "deriv_code": "JD10", "min_lot": 0.01, "contract_size": 1.0},
+    {"rank": 13, "name": "Jump 75 Index", "symbol": "DERIV:JUMP_75_INDEX", "deriv_code": "JD75", "min_lot": 0.01, "contract_size": 1.0},
+    {"rank": 14, "name": "Jump 100 Index", "symbol": "DERIV:JUMP_100_INDEX", "deriv_code": "JD100", "min_lot": 0.1, "contract_size": 1.0},
 ]
+
+_FALLBACK_SPECS_BY_CODE = {
+    item["deriv_code"]: (float(item["min_lot"]), float(item["contract_size"]))
+    for item in FALLBACK_WATCHLIST
+}
+
+
+def compute_lot_risk(
+    meta: dict[str, Any],
+    entry_est: float | None,
+    sl_est: float | None,
+    target_risk_usd: float = TARGET_RISK_USD,
+    max_min_lot_risk_usd: float = MAX_MIN_LOT_RISK_USD,
+) -> dict[str, Any]:
+    """Compute real Deriv min-lot USD risk and suggested lot size for a $2.00 (1R) budget."""
+    code = str(meta.get("deriv_code", ""))
+    fb_lot, fb_cs = _FALLBACK_SPECS_BY_CODE.get(code, (None, None))
+    min_lot = float(meta["min_lot"]) if meta.get("min_lot") is not None else fb_lot
+    cs = float(meta["contract_size"]) if meta.get("contract_size") is not None else fb_cs
+    if min_lot is None or cs is None or entry_est is None or sl_est is None:
+        return {
+            "min_lot": min_lot,
+            "contract_size": cs,
+            "min_lot_risk_usd": None,
+            "suggested_lot_2usd": None,
+            "est_risk_at_suggested_lot": None,
+            "risk_ok_2usd": None,
+        }
+    sl_dist = abs(entry_est - sl_est)
+    if sl_dist <= 0 or min_lot <= 0 or cs <= 0:
+        return {
+            "min_lot": min_lot,
+            "contract_size": cs,
+            "min_lot_risk_usd": None,
+            "suggested_lot_2usd": None,
+            "est_risk_at_suggested_lot": None,
+            "risk_ok_2usd": None,
+        }
+    min_lot_risk = round(sl_dist * min_lot * cs, 2)
+    raw_lot = target_risk_usd / (sl_dist * cs)
+    steps = max(1, int(raw_lot // min_lot))
+    lot_decimals = len(f"{min_lot:g}".split(".")[1]) if "." in f"{min_lot:g}" else 0
+    suggested_lot = round(steps * min_lot, lot_decimals)
+    est_risk = round(suggested_lot * cs * sl_dist, 2)
+    return {
+        "min_lot": min_lot,
+        "contract_size": cs,
+        "min_lot_risk_usd": min_lot_risk,
+        "suggested_lot_2usd": suggested_lot,
+        "est_risk_at_suggested_lot": est_risk,
+        "risk_ok_2usd": bool(min_lot_risk <= max_min_lot_risk_usd),
+    }
 
 
 def load_verified_deriv_watchlist(path: Path = WATCHLIST_PATH) -> list[dict[str, Any]]:
@@ -92,6 +147,8 @@ def load_verified_deriv_watchlist(path: Path = WATCHLIST_PATH) -> list[dict[str,
             val = val.strip('"').strip("'")
             if key in ("name", "symbol", "deriv_code"):
                 current[key] = val
+            elif key in ("min_lot", "contract_size"):
+                current[key] = float(val)
             elif key == "verified":
                 current[key] = val.lower() == "true"
 
@@ -482,8 +539,19 @@ def _evaluate_direction(
         and (((tapped_zone is not None or tapped_tenkan) and (c > ichi["kijun"] if is_buy else c < ichi["kijun"])) or tapped_kijun)
     )
     tight_wick = bar_range > 0 and opposing_wick <= 0.30 * bar_range
-    clean_bos_20 = bool(candle_ok and tight_wick and ((is_buy and c > smc["prior_high_20"]) or (not is_buy and c < smc["prior_low_20"])))
-    clean_bos_5 = bool(candle_ok and tight_wick and ((is_buy and c > smc["int_high_5"]) or (not is_buy and c < smc["int_low_5"])))
+    bos_body_ok = bar_range > 0 and body >= 0.40 * bar_range
+    clean_bos_20 = bool(
+        candle_ok
+        and bos_body_ok
+        and tight_wick
+        and ((is_buy and c > smc["prior_high_20"]) or (not is_buy and c < smc["prior_low_20"]))
+    )
+    clean_bos_5 = bool(
+        candle_ok
+        and bos_body_ok
+        and tight_wick
+        and ((is_buy and c > smc["int_high_5"]) or (not is_buy and c < smc["int_low_5"]))
+    )
     has_confirm_trigger = bool(pullback_bounce or clean_bos_20 or clean_bos_5)
 
     near_pullback = bool(tapped_fvg or tapped_ob or tapped_tenkan or tapped_kijun) or (
@@ -524,9 +592,9 @@ def _evaluate_direction(
     tp1_est = c + (2.0 * risk if is_buy else -2.0 * risk)
     tp2_est = obstacle if rr_struct >= 2.0 else (c + (2.5 * risk if is_buy else -2.5 * risk))
 
-    safety_core = bool(outside_kumo and di_aligned and has_confirm_trigger and rr_struct >= 2.0)
-    soft_misses = sum([not adx_strict, not tk_strict, not rsi_strict])
-    all_soft_ok = bool(adx_soft_ok and tk_soft_ok and rsi_soft_ok)
+    safety_core = bool(outside_kumo and di_aligned and adx_strict and has_confirm_trigger and rr_struct >= 2.0)
+    soft_misses = sum([not tk_strict, not rsi_strict])
+    all_soft_ok = bool(tk_soft_ok and rsi_soft_ok)
 
     is_a_plus = bool(safety_core and soft_misses == 0)
     is_b_plus = bool(safety_core and all_soft_ok and soft_misses == 1)
@@ -664,6 +732,13 @@ def _analyze_with_context(
         extension_atr = round(drift / atr15, 2)
         is_extended = bool(extension_atr > 0.40)
 
+    lot_info = compute_lot_risk(meta, entry_est, best["sl_est"])
+    score_final = best["score"]
+    blocked_by_risk = bool(status.startswith(("A+", "B+")) and lot_info["risk_ok_2usd"] is False)
+    if blocked_by_risk:
+        status = "WATCH"
+        score_final = min(score_final, 80)
+
     # Pre-stage trigger zone for PULLBACK candidates (prepare chart BEFORE breakout)
     pre_stage_watch: str | None = None
     if status == "PULLBACK":
@@ -678,7 +753,14 @@ def _analyze_with_context(
 
     if status.startswith(("A+", "B+")):
         ext_warn = f" [ÉTIRE {extension_atr:+.2f} ATR]" if is_extended else ""
-        note = f"VALIDÉ ({best['trigger_kind']}) | SL {_fmt_num(best['sl_est'], prec)} -> TP1 {_fmt_num(best['tp1_est'], prec)}{ext_warn}"
+        lot_txt = (
+            f" | Lot $2={lot_info['suggested_lot_2usd']} (Min ${lot_info['min_lot_risk_usd']:.2f})"
+            if lot_info["min_lot_risk_usd"] is not None
+            else ""
+        )
+        note = f"VALIDÉ ({best['trigger_kind']}) | SL {_fmt_num(best['sl_est'], prec)} -> TP1 {_fmt_num(best['tp1_est'], prec)}{lot_txt}{ext_warn}"
+    elif blocked_by_risk:
+        note = f"Risque lot min ${lot_info['min_lot_risk_usd']:.2f}>$2.50 (compte $10)"
     elif status == "PULLBACK":
         need = "bougie VERTE fermée" if best["direction"] == "BUY" else "bougie ROUGE fermée"
         note = f"Repli {best['direction']} -> attend {need} | {pre_stage_watch}"
@@ -709,7 +791,7 @@ def _analyze_with_context(
         "deriv_code": meta["deriv_code"],
         "status": status,
         "bias": best["direction"],
-        "score": best["score"],
+        "score": score_final,
         "closed_bar_ts": int(closed_bar["ts"]),
         "closed_bar_utc": closed_ts,
         "closed_price": round(closed_bar["close"], prec),
@@ -730,6 +812,12 @@ def _analyze_with_context(
         "rr_struct": best["rr_struct"],
         "extension_atr": extension_atr,
         "is_extended": is_extended,
+        "min_lot": lot_info["min_lot"],
+        "contract_size": lot_info["contract_size"],
+        "min_lot_risk_usd": lot_info["min_lot_risk_usd"],
+        "suggested_lot_2usd": lot_info["suggested_lot_2usd"],
+        "est_risk_at_suggested_lot": lot_info["est_risk_at_suggested_lot"],
+        "risk_ok_2usd": lot_info["risk_ok_2usd"],
         "pre_stage_watch": pre_stage_watch,
         "candle_ok": best["candle_ok"],
         "trigger_kind": best["trigger_kind"],
@@ -837,7 +925,7 @@ async def run_once_async(
     watches = [r for r in results if r["status"] == "WATCH"]
 
     payload: dict[str, Any] = {
-        "scanner_version": "v2.3",
+        "scanner_version": "v2.4",
         "scan_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "elapsed_s": elapsed,
         "symbols_fetched": sum(1 for item in watchlist if (item["symbol"], "5") in raw_data),

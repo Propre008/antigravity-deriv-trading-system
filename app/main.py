@@ -143,6 +143,17 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     kumo = html.escape(str(row.get("kumo_state", "N/D")))
     trig = html.escape(str(row.get("trigger_kind", "N/D")))
 
+    lot_sugg = row.get("suggested_lot_2usd")
+    est_risk = row.get("est_risk_at_suggested_lot")
+    min_risk = row.get("min_lot_risk_usd")
+    if lot_sugg is not None and est_risk is not None and min_risk is not None:
+        lot_line = (
+            f"💰 <b>Lot conseillé ($2) :</b> <code>{lot_sugg}</code> "
+            f"(Risque ≈ <code>${est_risk:.2f}</code> | Lot min = <code>${min_risk:.2f}</code>)\n"
+        )
+    else:
+        lot_line = ""
+
     msg = (
         f"🚨 <b>TICKET INSTANTANÉ — {tier} ({row.get('score', 0)}/100)</b>\n"
         f"📌 <b>{name}</b> (<code>{code}</code>) | <code>5m</code> ({bar_utc})\n\n"
@@ -150,9 +161,10 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         f"• <b>Stop Loss (SL) :</b> <code>{row.get('sl_est')}</code>\n"
         f"• <b>TP1 (2.0R) :</b> <code>{row.get('tp1_est')}</code>\n"
         f"• <b>TP2 (2.5R) :</b> <code>{row.get('tp2_est')}</code>\n\n"
+        f"{lot_line}"
         f"⚙️ <b>Moteur :</b> {kumo} | <code>ADX {row.get('adx')}</code> | <code>RSI 1h {row.get('rsi_1h')}</code> | <code>R:R {row.get('rr_struct')}</code>\n"
         f"🎯 <b>Déclencheur :</b> {trig}\n\n"
-        f"🛡️ <i>Rappel Prop-Firm ($10 / 1R=$2) : vérifie sur MT5 que la perte sur SL ≤ $2.00 et vérifie qu'aucun vieux FVG opposé ne bloque TP1.</i>"
+        f"🛡️ <i>Prop-Firm ($10 / 1R=$2) : vérifie visuellement le graphique avant de cliquer sur MT5.</i>"
     )
     markup = {
         "inline_keyboard": [[{"text": f"📈 Vérifier {row.get('deriv_code')} sur TradingView", "url": tv_chart_url(row["symbol"])}]]
@@ -302,6 +314,7 @@ async def api_scan(
         h
         for h in payload["actionable"]
         if not h.get("is_extended")
+        and h.get("risk_ok_2usd") is not False
         and h.get("closed_bar_ts") is not None
         and (now_ts - float(h["closed_bar_ts"])) < 600.0
     ]
@@ -373,6 +386,13 @@ def _format_chart_card(r: dict[str, Any], title_prefix: str = "📊") -> tuple[s
     """Format concise <=1024-char Telegram photo caption + TradingView link button."""
     if str(r.get("status", "")).startswith(("A+", "B+")):
         return _format_signal_ticket(r)
+    min_risk = r.get("min_lot_risk_usd")
+    lot_sugg = r.get("suggested_lot_2usd")
+    risk_txt = (
+        f"• <b>Lot $2 :</b> <code>{lot_sugg}</code> | <b>Risque lot min :</b> <code>${min_risk:.2f}</code>\n"
+        if min_risk is not None and lot_sugg is not None
+        else ""
+    )
     msg = (
         f"{html.escape(title_prefix)} <b>{html.escape(str(r['name']))}</b> (<code>{html.escape(str(r['deriv_code']))}</code>)\n"
         f"• <b>Statut :</b> <b>{html.escape(str(r['status']))}</b> ({r['score']}/100)\n"
@@ -380,6 +400,7 @@ def _format_chart_card(r: dict[str, Any], title_prefix: str = "📊") -> tuple[s
         f"• <b>Nuage :</b> {html.escape(str(r.get('kumo_state')))} | Tenkan <code>{r.get('tenkan')}</code> | Kijun <code>{r.get('kijun')}</code>\n"
         f"• <b>ADX :</b> <code>{r.get('adx')}</code> | <b>RSI 1h :</b> <code>{r.get('rsi_1h')}</code> | <b>R:R :</b> <code>{r.get('rr_struct')}</code>\n"
         f"• <b>SL est. :</b> <code>{r.get('sl_est')}</code> | <b>TP1 :</b> <code>{r.get('tp1_est')}</code> | <b>TP2 :</b> <code>{r.get('tp2_est')}</code>\n"
+        f"{risk_txt}"
         f"• <b>Diagnostic :</b> <i>{html.escape(str(r.get('pre_stage_watch') or r.get('note') or ''))}</i>"
     )
     markup = {"inline_keyboard": [[{"text": f"📈 Ouvrir {r['deriv_code']} sur TradingView", "url": tv_chart_url(r["symbol"])}]]}
