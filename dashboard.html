@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Deriv CFD Micro-Challenge 10$ (2$/trade) — Prop-Firm Journal</title>
+<style>
+  :root {
+    --bg:#0b1120; --panel:#111827; --border:#1f2937; --text:#e5e7eb; --muted:#9ca3af;
+    --green:#22c55e; --red:#ef4444; --amber:#f59e0b; --blue:#38bdf8;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:Inter,Segoe UI,system-ui,sans-serif; background:var(--bg); color:var(--text); padding:20px; }
+  .wrap { max-width:1360px; margin:0 auto; }
+  header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:18px; border-bottom:1px solid var(--border); padding-bottom:14px; }
+  h1 { margin:0; font-size:20px; letter-spacing:-0.02em; }
+  h3 { margin:0 0 10px 0; font-size:14px; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); }
+  .sub { font-size:11px; color:var(--muted); margin-top:2px; }
+  .muted { color:var(--muted); }
+  .pos { color:var(--green); }
+  .neg { color:var(--red); }
+  .badge { display:inline-block; padding:3px 9px; border-radius:999px; font-size:11px; font-weight:700; letter-spacing:0.04em; }
+  .badge-green { background:rgba(34,197,94,0.15); color:var(--green); border:1px solid rgba(34,197,94,0.4); }
+  .badge-amber { background:rgba(245,158,11,0.15); color:var(--amber); border:1px solid rgba(245,158,11,0.4); }
+  .badge-red { background:rgba(239,68,68,0.15); color:var(--red); border:1px solid rgba(239,68,68,0.4); }
+  .badge-blue { background:rgba(56,189,248,0.15); color:var(--blue); border:1px solid rgba(56,189,248,0.4); }
+  .badge-slate { background:#1f2937; color:#cbd5e1; border:1px solid #334155; }
+  .alert { background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.45); border-radius:10px; padding:12px 16px; margin-bottom:16px; font-size:13px; }
+  .alert ul { margin:6px 0 0 18px; padding:0; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:12px; margin-bottom:16px; }
+  .kpi { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:14px; }
+  .kpi .lbl { font-size:11px; text-transform:uppercase; letter-spacing:0.05em; color:var(--muted); }
+  .kpi .val { font-size:22px; font-weight:700; margin-top:4px; }
+  .bullets { display:flex; gap:5px; margin-top:6px; flex-wrap:wrap; }
+  .bullet { width:14px; height:8px; border-radius:3px; }
+  .bullet.on { background:var(--green); }
+  .bullet.off { background:#374151; }
+  .grid-2 { display:grid; grid-template-columns:2fr 1fr; gap:14px; margin-bottom:14px; }
+  .grid-3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(310px,1fr)); gap:14px; margin-bottom:14px; }
+  @media (max-width:920px) { .grid-2 { grid-template-columns:1fr; } }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:14px; overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { text-align:left; padding:8px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:11px; text-transform:uppercase; }
+  .dir-long { color:var(--green); font-weight:700; }
+  .dir-short { color:var(--red); font-weight:700; }
+  .filters { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+  .filters select, .filters input { background:#0b1120; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 10px; font-size:12px; }
+  a { color:var(--blue); text-decoration:none; }
+  a:hover { text-decoration:underline; }
+  #lightbox { display:none; position:fixed; inset:0; background:rgba(0,0,0,0.85); z-index:50; align-items:center; justify-content:center; padding:24px; }
+  #lightbox img { max-width:95vw; max-height:90vh; border-radius:8px; border:1px solid #334155; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Deriv CFD Micro-Challenge 10$ (2$/trade)</h1>
+      <div class="sub">Risque fixe : <strong>$2.00 / trade (1R)</strong> · Trades/jour : <strong>Dynamique (SETUP VALIDÉ)</strong> · MAJ UTC : 2026-11-22T07:59:26Z</div>
+    </div>
+    <span class="badge badge-green">GARDE-FOU : GREEN</span>
+  </header>
+
+  
+
+  <div class="kpis">
+    <div class="kpi">
+      <div class="lbl">Equity / Capital</div>
+      <div class="val">$10.00</div>
+      <div class="sub ">$0.00 (0.0%) · 0.00R</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl">Balles de $2 restantes</div>
+      <div class="val">5</div>
+      <div class="bullets"><span class="bullet on"></span><span class="bullet on"></span><span class="bullet on"></span><span class="bullet on"></span><span class="bullet on"></span></div>
+    </div>
+    <div class="kpi">
+      <div class="lbl">Win Rate / Profit Factor</div>
+      <div class="val">N/D</div>
+      <div class="sub">PF: N/D · 0W / 0L / 0BE (0 clos)</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl">Expectancy (Espérance)</div>
+      <div class="val">N/D</div>
+      <div class="sub">N/D / trade · Avg W/L: N/D / N/D</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl">Drawdown (Actuel / Max)</div>
+      <div class="val">0.0%</div>
+      <div class="sub">Actuel: -$0.00 · Max: -$0.00 (0.0%)</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl">Discipline & Ouverts</div>
+      <div class="val">N/D</div>
+      <div class="sub">Ouverts: 0 ($0.00 à risque) · Max L-streak: 0</div>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <h3>Courbe d'Équité (USD)</h3>
+      <svg viewBox="0 0 760 210" width="100%" height="210" xmlns="http://www.w3.org/2000/svg">
+  <line x1="54" y1="182.0" x2="742" y2="182.0" stroke="#1f2937" stroke-width="1"/><text x="46" y="186.0" text-anchor="end" fill="#9ca3af" font-size="11">$8.00</text><line x1="54" y1="141.0" x2="742" y2="141.0" stroke="#1f2937" stroke-width="1"/><text x="46" y="145.0" text-anchor="end" fill="#9ca3af" font-size="11">$9.50</text><line x1="54" y1="100.0" x2="742" y2="100.0" stroke="#1f2937" stroke-width="1"/><text x="46" y="104.0" text-anchor="end" fill="#9ca3af" font-size="11">$11.00</text><line x1="54" y1="59.0" x2="742" y2="59.0" stroke="#1f2937" stroke-width="1"/><text x="46" y="63.0" text-anchor="end" fill="#9ca3af" font-size="11">$12.50</text><line x1="54" y1="18.0" x2="742" y2="18.0" stroke="#1f2937" stroke-width="1"/><text x="46" y="22.0" text-anchor="end" fill="#9ca3af" font-size="11">$14.00</text>
+  <line x1="54" y1="127.3" x2="742" y2="127.3" stroke="#64748b" stroke-dasharray="4,4" stroke-width="1.2"/>
+  <polygon points="157.2,182.0 157.2,127.3 157.2,182.0" fill="rgba(34,197,94,0.16)" />
+  <polyline fill="none" stroke="#22c55e" stroke-width="2.5" points="157.2,127.3" />
+  <circle cx="157.2" cy="127.3" r="4" fill="#22c55e" stroke="#0b1120" stroke-width="1.5"><title>INIT | Equity: $10.00 (+0.00R)</title></circle>
+</svg>
+    </div>
+    <div class="card">
+      <h3>Journal Quotidien (UTC)</h3>
+      <p class="muted">Aucune journée clôturée.</p>
+    </div>
+  </div>
+
+  <div class="grid-3">
+    <div class="card"><h3>Edge par Indice</h3><p class="muted">Aucun trade clôturé.</p></div>
+    <div class="card"><h3>Edge par Famille (Jump vs Smooth)</h3><p class="muted">Aucun trade clôturé.</p></div>
+    <div class="card"><h3>Edge par Session &amp; Mode</h3><p class="muted">Aucun trade clôturé.</p></div>
+  </div>
+
+  <div class="grid-3">
+    <div class="card"><h3>Coût des Erreurs / Discipline</h3><p class="muted">Aucun trade clôturé.</p></div>
+  </div>
+
+  <div class="card">
+    <h3>Historique Complet des Trades (0)</h3>
+    <div class="filters">
+      <input id="fSym" placeholder="Filtrer symbole (ex. JUMP_75)..." />
+      <select id="fStatus">
+        <option value="">Tous statuts</option>
+        <option value="OPEN">OPEN</option>
+        <option value="WIN">WIN</option>
+        <option value="LOSS">LOSS</option>
+        <option value="BE">BE</option>
+        <option value="CANCELLED">CANCELLED</option>
+      </select>
+      <select id="fMode">
+        <option value="">Tous modes</option>
+        <option value="INDICATEURS_PA">INDICATEURS_PA</option>
+        <option value="PA_PUR_TRACES">PA_PUR_TRACES</option>
+      </select>
+    </div>
+    <table id="tradesTable">
+      <thead>
+        <tr>
+          <th>ID / Date</th><th>Symbole</th><th>Dir</th><th>Statut</th><th>Mode / Session</th>
+          <th>Entry / SL / TP2</th><th>Résultat</th><th>Note / Tag</th><th>Preuves</th>
+        </tr>
+      </thead>
+      <tbody><tr><td colspan="9" class="muted" style="text-align:center;padding:24px;">Aucun trade enregistré — journal vierge prêt ($10.00 capital · 5 balles de $2.00).</td></tr></tbody>
+    </table>
+  </div>
+</div>
+
+<div id="lightbox" onclick="this.style.display='none'"><img id="lbImg" src="" alt="Capture trade" /></div>
+<script>
+  const fSym = document.getElementById('fSym');
+  const fStatus = document.getElementById('fStatus');
+  const fMode = document.getElementById('fMode');
+  function applyFilters() {
+    const s = fSym.value.trim().toUpperCase();
+    const st = fStatus.value;
+    const m = fMode.value;
+    document.querySelectorAll('#tradesTable tbody tr[data-status]').forEach(tr => {
+      const okS = !s || tr.dataset.symbol.toUpperCase().includes(s);
+      const okSt = !st || tr.dataset.status === st;
+      const okM = !m || tr.dataset.mode === m;
+      tr.style.display = (okS && okSt && okM) ? '' : 'none';
+    });
+  }
+  [fSym, fStatus, fMode].forEach(el => el.addEventListener('input', applyFilters));
+  document.querySelectorAll('.shot-link').forEach(a => {
+    a.addEventListener('click', e => {
+      e.preventDefault();
+      document.getElementById('lbImg').src = a.dataset.src;
+      document.getElementById('lightbox').style.display = 'flex';
+    });
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,42 @@
+# Configuration par défaut du système Trading Sniper V8
+version: "8.2"
+market_defaults:
+  crypto:
+    regime_ma_fast: 20
+    regime_ma_slow: 50
+    min_adx: 22.0
+    strong_adx: 25.0
+    score_threshold: 65.0
+    atr_length: 14
+    atr_stop_mult: 1.5
+    atr_tp1_mult: 2.0
+    atr_tp2_mult: 3.5
+    rvol_threshold: 1.2
+  synthetics:
+    regime_ma_fast: 20
+    regime_ma_slow: 50
+    min_adx: 20.0
+    strong_adx: 24.0
+    score_threshold: 60.0
+    atr_length: 14
+    atr_stop_mult: 1.2
+    atr_tp1_mult: 1.8
+    atr_tp2_mult: 3.0
+    rvol_threshold: 1.0
+  forex_gold:
+    regime_ma_fast: 20
+    regime_ma_slow: 50
+    min_adx: 23.0
+    strong_adx: 26.0
+    score_threshold: 65.0
+    atr_length: 14
+    atr_stop_mult: 1.4
+    atr_tp1_mult: 2.0
+    atr_tp2_mult: 3.0
+    rvol_threshold: 1.1
+
+confluence_weights:
+  smc_weight: 0.50
+  v8_weight: 0.50
+  synergy_bonus: 15.0
+  veto_penalty: 30.0

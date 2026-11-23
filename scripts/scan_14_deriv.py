@@ -1,0 +1,857 @@
+#!/usr/bin/env python3
+"""
+Zero-Quota 14-Index Deriv Pre-Scanner & Autonomous Sentinel v2.1.
+
+Features:
+  - Fetches 200 x 5m bars + 50 x 1h bars for all 14 verified Deriv indices over
+    TradingView's WebSocket (`0%` browser/LLM quota while monitoring).
+  - Exact Antigravity SMC V2.1 parity: ADX(14), ATR(15), Ichimoku (9,26,52,26),
+    RSI 1h(9) [25..68], 180-bar unmitigated FVG/OB zones (`High/Low + 0.5*ATR15`),
+    closed-candle confirmation, and structural obstacle R:R >= 2.0.
+  - Strict `N/D` preservation (`None`, never silently coerced to `0`).
+  - Validates both `A+` (strict) and `B+` (1 soft tolerance + full safety core).
+  - `--watch` mode: monitors every 5m candle close silently and exits with code 0
+    the moment an `A+` or `B+` setup is confirmed to wake the agent.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import websockets
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+TV_WS_URL = "wss://data.tradingview.com/socket.io/websocket?type=chart"
+ROOT_DIR = Path(__file__).resolve().parent.parent
+LOCAL_WATCHLIST_PATH = ROOT_DIR / "skills" / "tradingview-multi-scanner" / "references" / "watchlist.yaml"
+HOME_WATCHLIST_PATH = (
+    Path.home() / ".gemini" / "config" / "skills" / "tradingview-multi-scanner" / "references" / "watchlist.yaml"
+)
+WATCHLIST_PATH = LOCAL_WATCHLIST_PATH if LOCAL_WATCHLIST_PATH.exists() else HOME_WATCHLIST_PATH
+OUTPUT_PATH = ROOT_DIR / "data" / "latest_scan_14.json"
+WATCHER_LOG_PATH = ROOT_DIR / "data" / "watcher.log"
+
+FALLBACK_WATCHLIST = [
+    {"rank": 1, "name": "Volatility 50 (1s) Index", "symbol": "DERIV:VOLATILITY_50_1S_INDEX", "deriv_code": "1HZ50V"},
+    {"rank": 2, "name": "Volatility 100 Index", "symbol": "DERIV:VOLATILITY_100_INDEX", "deriv_code": "R_100"},
+    {"rank": 3, "name": "Step Index", "symbol": "DERIV:STEP_INDEX", "deriv_code": "STEP_INDEX"},
+    {"rank": 4, "name": "Volatility 10 (1s) Index", "symbol": "DERIV:VOLATILITY_10_1S_INDEX", "deriv_code": "1HZ10V"},
+    {"rank": 5, "name": "Volatility 15 (1s) Index", "symbol": "DERIV:VOLATILITY_15_1S_INDEX", "deriv_code": "1HZ15V"},
+    {"rank": 6, "name": "Volatility 30 (1s) Index", "symbol": "DERIV:VOLATILITY_30_1S_INDEX", "deriv_code": "1HZ30V"},
+    {"rank": 7, "name": "Volatility 25 Index", "symbol": "DERIV:VOLATILITY_25_INDEX", "deriv_code": "R_25"},
+    {"rank": 8, "name": "Volatility 75 Index", "symbol": "DERIV:VOLATILITY_75_INDEX", "deriv_code": "R_75"},
+    {"rank": 9, "name": "Volatility 10 Index", "symbol": "DERIV:VOLATILITY_10_INDEX", "deriv_code": "R_10"},
+    {"rank": 10, "name": "Volatility 50 Index", "symbol": "DERIV:VOLATILITY_50_INDEX", "deriv_code": "R_50"},
+    {"rank": 11, "name": "Volatility 75 (1s) Index", "symbol": "DERIV:VOLATILITY_75_1S_INDEX", "deriv_code": "1HZ75V"},
+    {"rank": 12, "name": "Jump 10 Index", "symbol": "DERIV:JUMP_10_INDEX", "deriv_code": "JD10"},
+    {"rank": 13, "name": "Jump 75 Index", "symbol": "DERIV:JUMP_75_INDEX", "deriv_code": "JD75"},
+    {"rank": 14, "name": "Jump 100 Index", "symbol": "DERIV:JUMP_100_INDEX", "deriv_code": "JD100"},
+]
+
+
+def load_verified_deriv_watchlist(path: Path = WATCHLIST_PATH) -> list[dict[str, Any]]:
+    """Parse verified `DERIV:*` entries from local `skills/` or home `.gemini` `watchlist.yaml`."""
+    candidates = [path, LOCAL_WATCHLIST_PATH, HOME_WATCHLIST_PATH]
+    resolved = next((p for p in candidates if p.exists()), None)
+    if resolved is None:
+        return FALLBACK_WATCHLIST
+    path = resolved
+
+    items: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    in_deriv_section = False
+
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("deriv_cfd_under_1usd:"):
+            in_deriv_section = True
+            continue
+        if in_deriv_section and stripped and not stripped.startswith("#") and raw_line.startswith("  ") and not raw_line.startswith("    "):
+            break
+        if not in_deriv_section or not stripped or stripped.startswith("#"):
+            continue
+
+        if stripped.startswith("- rank:"):
+            if current and current.get("verified") is True and str(current.get("symbol", "")).startswith("DERIV:"):
+                items.append(current)
+            current = {"rank": int(stripped.split(":", 1)[1].strip())}
+        elif current is not None and ":" in stripped:
+            key, val = [p.strip() for p in stripped.split(":", 1)]
+            val = val.strip('"').strip("'")
+            if key in ("name", "symbol", "deriv_code"):
+                current[key] = val
+            elif key == "verified":
+                current[key] = val.lower() == "true"
+
+    if current and current.get("verified") is True and str(current.get("symbol", "")).startswith("DERIV:"):
+        items.append(current)
+
+    return items if len(items) == 14 else FALLBACK_WATCHLIST
+
+
+def _tv_wrap(payload: dict[str, Any]) -> str:
+    body = json.dumps(payload, separators=(",", ":"))
+    return f"~m~{len(body)}~m~{body}"
+
+
+async def _fetch_socket_batch(
+    requests_spec: list[tuple[str, str, int]],
+    timeout_s: float = 12.0,
+) -> dict[tuple[str, str], list[dict[str, float]]]:
+    """Fetch `(symbol, timeframe, count)` series over a single TradingView WebSocket."""
+    results: dict[tuple[str, str], list[dict[str, float]]] = {}
+    session_map: dict[str, tuple[str, str]] = {}
+    deadline = time.monotonic() + timeout_s
+
+    async with websockets.connect(
+        TV_WS_URL,
+        origin="https://www.tradingview.com",
+        user_agent_header="Mozilla/5.0",
+        open_timeout=8,
+    ) as ws:
+        await ws.recv()
+        await ws.send(_tv_wrap({"m": "set_auth_token", "p": ["unauthorized_user_token"]}))
+
+        for idx, (symbol, tf, count) in enumerate(requests_spec, 1):
+            cs = f"cs_{tf}_{idx}"
+            session_map[cs] = (symbol, tf)
+            sym_arg = "=" + json.dumps({"symbol": symbol, "adjustment": "splits"})
+            await ws.send(_tv_wrap({"m": "chart_create_session", "p": [cs, ""]}))
+            await ws.send(_tv_wrap({"m": "resolve_symbol", "p": [cs, "sds_sym_1", sym_arg]}))
+            await ws.send(_tv_wrap({"m": "create_series", "p": [cs, "sds_1", "s1", "sds_sym_1", tf, count, ""]}))
+
+        while len(results) < len(requests_spec):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=min(rem, 4.0))
+            except asyncio.TimeoutError:
+                break
+
+            for part in re.split(r"~m~\d+~m~", raw)[1:]:
+                if part.startswith("~h~"):
+                    await ws.send(f"~m~{len(part)}~m~{part}")
+                    continue
+                pkt = json.loads(part)
+                if pkt.get("m") == "timescale_update":
+                    cs = pkt["p"][0]
+                    raw_bars = pkt["p"][1].get("sds_1", {}).get("s", [])
+                    if cs in session_map and raw_bars:
+                        parsed = [
+                            {
+                                "ts": float(b["v"][0]),
+                                "open": float(b["v"][1]),
+                                "high": float(b["v"][2]),
+                                "low": float(b["v"][3]),
+                                "close": float(b["v"][4]),
+                                "volume": float(b["v"][5]) if len(b["v"]) > 5 else 1.0,
+                            }
+                            for b in raw_bars
+                        ]
+                        parsed.sort(key=lambda x: x["ts"])
+                        results[session_map[cs]] = parsed
+
+    return results
+
+
+async def fetch_all_market_data(items: list[dict[str, Any]]) -> dict[tuple[str, str], list[dict[str, float]]]:
+    """Fetch 5m (600 bars ~50h) and 60m (60 bars) for all symbols with automatic retry."""
+    specs = []
+    for item in items:
+        specs.append((item["symbol"], "5", 600))
+        specs.append((item["symbol"], "60", 60))
+
+    combined = await _fetch_socket_batch(specs, timeout_s=12.0)
+    missing = [s for s in specs if (s[0], s[1]) not in combined]
+    if missing:
+        combined.update(await _fetch_socket_batch(missing, timeout_s=10.0))
+    return combined
+
+
+def wilder_rma(values: list[float], period: int) -> list[float | None]:
+    """Compute TradingView-compatible Wilder's RMA (`alpha = 1 / period`)."""
+    out: list[float | None] = [None] * len(values)
+    if len(values) < period:
+        return out
+
+    avg = sum(values[:period]) / period
+    out[period - 1] = avg
+    for i in range(period, len(values)):
+        avg = (avg * (period - 1) + values[i]) / period
+        out[i] = avg
+    return out
+
+
+def compute_dmi_and_atr15(bars: list[dict[str, float]], dmi_period: int = 14, atr_period: int = 15) -> dict[str, Any]:
+    """Compute Wilder's ADX(14)/DI(14) and ATR(15), returning None on missing inputs."""
+    n = len(bars)
+    tr = [bars[0]["high"] - bars[0]["low"]]
+    plus_dm = [0.0]
+    minus_dm = [0.0]
+
+    for i in range(1, n):
+        hi, lo, prev_c = bars[i]["high"], bars[i]["low"], bars[i - 1]["close"]
+        tr.append(max(hi - lo, abs(hi - prev_c), abs(lo - prev_c)))
+        up = hi - bars[i - 1]["high"]
+        dn = bars[i - 1]["low"] - lo
+        plus_dm.append(up if (up > dn and up > 0) else 0.0)
+        minus_dm.append(dn if (dn > up and dn > 0) else 0.0)
+
+    tr_rma14 = wilder_rma(tr, dmi_period)
+    pdm_series = wilder_rma(plus_dm, dmi_period)
+    mdm_series = wilder_rma(minus_dm, dmi_period)
+    atr15_series = wilder_rma(tr, atr_period)
+
+    dx_vals: list[float] = []
+    plus_di: float | None = None
+    minus_di: float | None = None
+    for i in range(n):
+        a, p, m = tr_rma14[i], pdm_series[i], mdm_series[i]
+        if a is None or p is None or m is None or a <= 0:
+            continue
+        plus_di = 100.0 * p / a
+        minus_di = 100.0 * m / a
+        denom = plus_di + minus_di
+        dx_vals.append(100.0 * abs(plus_di - minus_di) / denom if denom > 0 else 0.0)
+
+    adx_series = wilder_rma(dx_vals, dmi_period)
+    adx_raw = adx_series[-1] if adx_series else None
+    atr15_raw = atr15_series[-1] if atr15_series else None
+    return {
+        "adx": round(adx_raw, 2) if adx_raw is not None else None,
+        "plus_di": round(plus_di, 2) if plus_di is not None else None,
+        "minus_di": round(minus_di, 2) if minus_di is not None else None,
+        "atr15": atr15_raw,
+        "atr15_series": atr15_series,
+    }
+
+
+def compute_rsi(closes: list[float], period: int = 9) -> float | None:
+    """Compute Wilder's RSI matching TradingView `ta.rsi(close, period)`."""
+    if len(closes) <= period:
+        return None
+    gains = [max(closes[i] - closes[i - 1], 0.0) for i in range(1, len(closes))]
+    losses = [max(closes[i - 1] - closes[i], 0.0) for i in range(1, len(closes))]
+    avg_g = wilder_rma(gains, period)[-1]
+    avg_l = wilder_rma(losses, period)[-1]
+    if avg_g is None or avg_l is None:
+        return None
+    if avg_l == 0:
+        return 100.0
+    rs = avg_g / avg_l
+    return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+
+def _donchian_mid(bars: list[dict[str, float]], end_idx: int, length: int) -> float:
+    start_idx = max(0, end_idx - length + 1)
+    window = bars[start_idx : end_idx + 1]
+    return (max(b["high"] for b in window) + min(b["low"] for b in window)) / 2.0
+
+
+def compute_ichimoku(bars: list[dict[str, float]]) -> dict[str, Any]:
+    """Compute Ichimoku (9, 26, 52, 26) at the last closed bar (`len - 1`)."""
+    c = len(bars) - 1
+    tenkan = _donchian_mid(bars, c, 9)
+    kijun = _donchian_mid(bars, c, 26)
+
+    cloud_idx = max(0, c - 25)
+    span_a = (_donchian_mid(bars, cloud_idx, 9) + _donchian_mid(bars, cloud_idx, 26)) / 2.0
+    span_b = _donchian_mid(bars, cloud_idx, 52)
+    kumo_top = max(span_a, span_b)
+    kumo_bottom = min(span_a, span_b)
+
+    close_c = bars[c]["close"]
+    if close_c > kumo_top:
+        state = "ABOVE_KUMO"
+    elif close_c < kumo_bottom:
+        state = "BELOW_KUMO"
+    else:
+        state = "IN_KUMO"
+
+    return {
+        "tenkan": tenkan,
+        "kijun": kijun,
+        "kumo_top": kumo_top,
+        "kumo_bottom": kumo_bottom,
+        "state": state,
+        "tk_bull": tenkan > kijun,
+        "tk_bear": tenkan < kijun,
+    }
+
+
+def detect_smc_zones_180(
+    bars: list[dict[str, float]],
+    atr15_series: list[float | None],
+    lookback: int = 550,
+) -> dict[str, Any]:
+    """Scan up to 550 closed bars (~46h) for unmitigated FVGs, Order Blocks, and swings."""
+    n = len(bars)
+    start = max(5, n - lookback)
+    last_close = bars[-1]["close"]
+
+    bull_fvgs: list[dict[str, Any]] = []
+    bear_fvgs: list[dict[str, Any]] = []
+    bull_obs: list[dict[str, Any]] = []
+    bear_obs: list[dict[str, Any]] = []
+
+    for i in range(start, n):
+        b0, b1, b2 = bars[i - 2], bars[i - 1], bars[i]
+        subsequent = bars[i + 1 :]
+
+        if b2["low"] > b0["high"] and b1["close"] > b1["open"]:
+            bottom, top = b0["high"], b2["low"]
+            if not any(s["low"] <= bottom for s in subsequent):
+                bull_fvgs.append({"bottom": bottom, "top": top, "idx": i})
+
+        if b2["high"] < b0["low"] and b1["close"] < b1["open"]:
+            bottom, top = b2["high"], b0["low"]
+            if not any(s["high"] >= top for s in subsequent):
+                bear_fvgs.append({"bottom": bottom, "top": top, "idx": i})
+
+        atr_i = atr15_series[i]
+        if atr_i is None or atr_i <= 0:
+            continue
+        body_i = abs(bars[i]["close"] - bars[i]["open"])
+        if body_i <= 1.2 * atr_i:
+            continue
+
+        prev_5_high = max(b["high"] for b in bars[i - 5 : i])
+        prev_5_low = min(b["low"] for b in bars[i - 5 : i])
+
+        if bars[i]["close"] > bars[i]["open"] and bars[i]["close"] > prev_5_high:
+            for m in range(i - 1, max(i - 6, 0), -1):
+                if bars[m]["close"] < bars[m]["open"]:
+                    atr_m = atr15_series[m] if atr15_series[m] is not None else atr_i
+                    bottom = bars[m]["low"] - 0.5 * atr_m
+                    top = bars[m]["high"] + 0.5 * atr_m
+                    if not any(s["close"] < bottom for s in subsequent):
+                        bull_obs.append({"bottom": bottom, "top": top, "idx": m})
+                    break
+        elif bars[i]["close"] < bars[i]["open"] and bars[i]["close"] < prev_5_low:
+            for m in range(i - 1, max(i - 6, 0), -1):
+                if bars[m]["close"] > bars[m]["open"]:
+                    atr_m = atr15_series[m] if atr15_series[m] is not None else atr_i
+                    bottom = bars[m]["low"] - 0.5 * atr_m
+                    top = bars[m]["high"] + 0.5 * atr_m
+                    if not any(s["close"] > top for s in subsequent):
+                        bear_obs.append({"bottom": bottom, "top": top, "idx": m})
+                    break
+
+    return {
+        "swing_high_20": max(b["high"] for b in bars[-20:]),
+        "swing_low_20": min(b["low"] for b in bars[-20:]),
+        "prior_high_20": max(b["high"] for b in bars[-21:-1]),
+        "prior_low_20": min(b["low"] for b in bars[-21:-1]),
+        "int_high_5": max(b["high"] for b in bars[-6:-1]),
+        "int_low_5": min(b["low"] for b in bars[-6:-1]),
+        "session_high_180": max(b["high"] for b in bars[-lookback:]),
+        "session_low_180": min(b["low"] for b in bars[-lookback:]),
+        "bull_fvgs": bull_fvgs,
+        "bear_fvgs": bear_fvgs,
+        "bull_obs": bull_obs,
+        "bear_obs": bear_obs,
+        "nearest_bull_fvg": min(bull_fvgs, key=lambda z: abs(last_close - (z["bottom"] + z["top"]) / 2.0), default=None),
+        "nearest_bear_fvg": min(bear_fvgs, key=lambda z: abs(last_close - (z["bottom"] + z["top"]) / 2.0), default=None),
+    }
+
+
+def _evaluate_direction(
+    direction: str,
+    closed_bar: dict[str, float],
+    ichi: dict[str, Any],
+    dmi: dict[str, Any],
+    rsi_1h: float | None,
+    smc: dict[str, Any],
+) -> dict[str, Any]:
+    """Evaluate closed-candle confirmation, A+/B+ tier, and structural obstacle R:R."""
+    is_buy = direction == "BUY"
+    o, h, l, c = closed_bar["open"], closed_bar["high"], closed_bar["low"], closed_bar["close"]
+    adx = dmi["adx"]
+    atr = dmi["atr15"]
+    plus_di = dmi["plus_di"]
+    minus_di = dmi["minus_di"]
+
+    if adx is None or atr is None or atr <= 0 or plus_di is None or minus_di is None:
+        return {
+            "direction": direction,
+            "cycle_status": "NO-TRADE",
+            "score": 0,
+            "candle_ok": False,
+            "has_confirm_trigger": False,
+            "trigger_kind": "N/D",
+            "entry_est": c,
+            "sl_est": None,
+            "tp1_est": None,
+            "tp2_est": None,
+            "obstacle": None,
+            "rr_struct": None,
+        }
+
+    bar_range = h - l
+    body = abs(c - o)
+    opposing_wick = (h - max(o, c)) if is_buy else (min(o, c) - l)
+    candle_dir_ok = (c > o) if is_buy else (c < o)
+    candle_ok = bool(bar_range > 0 and candle_dir_ok and body >= 0.30 * bar_range and opposing_wick <= 0.40 * bar_range)
+
+    outside_kumo = ichi["state"] == ("ABOVE_KUMO" if is_buy else "BELOW_KUMO")
+    di_aligned = (plus_di > minus_di) if is_buy else (minus_di > plus_di)
+
+    tk_strict = ichi["tk_bull"] if is_buy else ichi["tk_bear"]
+    tk_soft_ok = bool(
+        outside_kumo
+        and (
+            tk_strict
+            or (is_buy and c > max(ichi["tenkan"], ichi["kijun"]))
+            or (not is_buy and c < min(ichi["tenkan"], ichi["kijun"]))
+        )
+    )
+    adx_strict = adx >= 23.0
+    adx_soft_ok = adx >= 20.0
+    rsi_strict = rsi_1h is not None and 25.0 <= rsi_1h <= 68.0
+    rsi_soft_ok = rsi_1h is not None and 22.0 <= rsi_1h <= 73.0
+
+    # Tap detection for FVG / OB / Tenkan / Kijun
+    fvgs = smc["bull_fvgs"] if is_buy else smc["bear_fvgs"]
+    obs = smc["bull_obs"] if is_buy else smc["bear_obs"]
+
+    def _find_tap(zones: list[dict[str, Any]]) -> dict[str, Any] | None:
+        hits = [
+            z for z in zones
+            if (is_buy and l <= z["top"] + 0.25 * atr and c >= z["bottom"])
+            or (not is_buy and h >= z["bottom"] - 0.25 * atr and c <= z["top"])
+        ]
+        return min(hits, key=lambda z: abs(c - (z["bottom"] + z["top"]) / 2.0), default=None)
+
+    tapped_ob = _find_tap(obs)
+    tapped_fvg = _find_tap(fvgs)
+    tapped_zone = tapped_ob if tapped_ob is not None else tapped_fvg
+    tap_label = "OB" if tapped_ob is not None else ("FVG" if tapped_fvg is not None else "")
+
+    tapped_tenkan = (l <= ichi["tenkan"] + 0.25 * atr and c > ichi["tenkan"]) if is_buy else (
+        h >= ichi["tenkan"] - 0.25 * atr and c < ichi["tenkan"]
+    )
+    tapped_kijun = (l <= ichi["kijun"] + 0.25 * atr and c > ichi["kijun"]) if is_buy else (
+        h >= ichi["kijun"] - 0.25 * atr and c < ichi["kijun"]
+    )
+
+    pullback_bounce = bool(
+        candle_ok
+        and (((tapped_zone is not None or tapped_tenkan) and (c > ichi["kijun"] if is_buy else c < ichi["kijun"])) or tapped_kijun)
+    )
+    tight_wick = bar_range > 0 and opposing_wick <= 0.30 * bar_range
+    clean_bos_20 = bool(candle_ok and tight_wick and ((is_buy and c > smc["prior_high_20"]) or (not is_buy and c < smc["prior_low_20"])))
+    clean_bos_5 = bool(candle_ok and tight_wick and ((is_buy and c > smc["int_high_5"]) or (not is_buy and c < smc["int_low_5"])))
+    has_confirm_trigger = bool(pullback_bounce or clean_bos_20 or clean_bos_5)
+
+    near_pullback = bool(tapped_fvg or tapped_ob or tapped_tenkan or tapped_kijun) or (
+        abs(c - ichi["tenkan"]) <= 1.2 * atr
+        or (smc["nearest_bull_fvg"] is not None and is_buy and 0 <= c - smc["nearest_bull_fvg"]["top"] <= 1.5 * atr)
+        or (smc["nearest_bear_fvg"] is not None and not is_buy and 0 <= smc["nearest_bear_fvg"]["bottom"] - c <= 1.5 * atr)
+    )
+
+    # Structural SL (Param #12 Buffer SL = 1.0 * ATR15) & 550-bar obstacle R:R
+    if is_buy:
+        base_sl = min(tapped_zone["bottom"], l) if tapped_zone is not None else l
+        sl_est = base_sl - 1.0 * atr
+        risk = max(c - sl_est, 1.0 * atr)
+        obstacles = [max(z["bottom"], c) for z in smc["bear_fvgs"] if z["top"] > c] + [
+            max(z["bottom"], c) for z in smc["bear_obs"] if z["top"] > c
+        ]
+        if not clean_bos_20 and smc["swing_high_20"] > c + 0.05 * atr:
+            obstacles.append(smc["swing_high_20"])
+        if not obstacles and smc["session_high_180"] > c + 0.05 * atr:
+            obstacles.append(smc["session_high_180"])
+        obstacle = min(obstacles) if obstacles else (c + 2.5 * risk)
+        room = max(obstacle - c, 0.0)
+    else:
+        base_sl = max(tapped_zone["top"], h) if tapped_zone is not None else h
+        sl_est = base_sl + 1.0 * atr
+        risk = max(sl_est - c, 1.0 * atr)
+        obstacles = [min(z["top"], c) for z in smc["bull_fvgs"] if z["bottom"] < c] + [
+            min(z["top"], c) for z in smc["bull_obs"] if z["bottom"] < c
+        ]
+        if not clean_bos_20 and smc["swing_low_20"] < c - 0.05 * atr:
+            obstacles.append(smc["swing_low_20"])
+        if not obstacles and smc["session_low_180"] < c - 0.05 * atr:
+            obstacles.append(smc["session_low_180"])
+        obstacle = max(obstacles) if obstacles else (c - 2.5 * risk)
+        room = max(c - obstacle, 0.0)
+
+    rr_struct = round(room / risk, 2) if risk > 0 else 0.0
+    tp1_est = c + (2.0 * risk if is_buy else -2.0 * risk)
+    tp2_est = obstacle if rr_struct >= 2.0 else (c + (2.5 * risk if is_buy else -2.5 * risk))
+
+    safety_core = bool(outside_kumo and di_aligned and has_confirm_trigger and rr_struct >= 2.0)
+    soft_misses = sum([not adx_strict, not tk_strict, not rsi_strict])
+    all_soft_ok = bool(adx_soft_ok and tk_soft_ok and rsi_soft_ok)
+
+    is_a_plus = bool(safety_core and soft_misses == 0)
+    is_b_plus = bool(safety_core and all_soft_ok and soft_misses == 1)
+
+    if ichi["state"] == "IN_KUMO" or adx < 20.0:
+        cycle_status = "NO-TRADE"
+    elif is_a_plus:
+        cycle_status = f"A+_{direction}"
+    elif is_b_plus:
+        cycle_status = f"B+_{direction}"
+    elif outside_kumo and di_aligned and adx_strict and rsi_strict and not has_confirm_trigger and near_pullback:
+        cycle_status = "PULLBACK"
+    elif outside_kumo and di_aligned and adx_soft_ok:
+        cycle_status = "WATCH"
+    else:
+        cycle_status = "NO-TRADE"
+
+    # Weighted score consistent with A+ (85..100) / B+ (75..84) / PULLBACK / WATCH
+    score = 0
+    if outside_kumo:
+        score += 25
+    if tk_strict:
+        score += 15
+    elif tk_soft_ok:
+        score += 8
+    if adx_strict and di_aligned:
+        score += 25
+    elif adx_soft_ok and di_aligned:
+        score += 15
+    if rsi_strict:
+        score += 15
+    elif rsi_soft_ok:
+        score += 8
+    if has_confirm_trigger:
+        score += 20
+    elif near_pullback:
+        score += 10
+
+    if cycle_status.startswith("A+"):
+        score = max(score, 90)
+    elif cycle_status.startswith("B+"):
+        score = min(max(score, 75), 84)
+    elif cycle_status == "PULLBACK":
+        score = min(max(score, 70), 84)
+    elif cycle_status == "NO-TRADE":
+        score = min(score, 59)
+
+    trigger_kind = (
+        "BOS_20"
+        if clean_bos_20
+        else ("BOS_5" if clean_bos_5 else (f"Rebond {tap_label or ('Tenkan' if tapped_tenkan else 'Kijun')}" if pullback_bounce else "Aucun"))
+    )
+
+    return {
+        "direction": direction,
+        "cycle_status": cycle_status,
+        "score": int(score),
+        "candle_ok": candle_ok,
+        "has_confirm_trigger": has_confirm_trigger,
+        "trigger_kind": trigger_kind,
+        "entry_est": c,
+        "sl_est": sl_est,
+        "tp1_est": tp1_est,
+        "tp2_est": tp2_est,
+        "obstacle": obstacle,
+        "rr_struct": rr_struct,
+    }
+
+
+def _precision_for(price: float) -> int:
+    if price >= 1000:
+        return 2
+    if price >= 100:
+        return 3
+    return 4
+
+
+def _fmt_num(val: float | None, prec: int) -> str:
+    return f"{val:.{prec}f}" if val is not None else "N/D"
+
+
+def analyze_symbol(
+    meta: dict[str, Any],
+    bars_5m: list[dict[str, float]],
+    bars_60m: list[dict[str, float]],
+) -> dict[str, Any]:
+    """Run v2.1 closed-candle 5m + 1h evaluation for one symbol with strict N/D."""
+    if len(bars_5m) < 90 or len(bars_60m) < 12:
+        return {
+            "rank": meta.get("rank"),
+            "name": meta["name"],
+            "symbol": meta["symbol"],
+            "deriv_code": meta["deriv_code"],
+            "status": "NO-TRADE",
+            "score": 0,
+            "closed_price": None,
+            "kumo_state": "N/D",
+            "adx": None,
+            "rsi_1h": None,
+            "rr_struct": None,
+            "note": "Données insuffisantes (N/D)",
+        }
+
+    closed_5m = bars_5m[:-1]
+    live_5m = bars_5m[-1]
+    closed_bar = closed_5m[-1]
+    closed_60m = bars_60m[:-1]
+
+    ichi = compute_ichimoku(closed_5m)
+    dmi = compute_dmi_and_atr15(closed_5m, dmi_period=14, atr_period=15)
+    rsi_1h = compute_rsi([b["close"] for b in closed_60m], period=9)
+    if rsi_1h is None:
+        rsi_1h = compute_rsi([b["close"] for b in bars_60m], period=9)
+    smc = detect_smc_zones_180(closed_5m, dmi["atr15_series"], lookback=550)
+
+    buy_eval = _evaluate_direction("BUY", closed_bar, ichi, dmi, rsi_1h, smc)
+    sell_eval = _evaluate_direction("SELL", closed_bar, ichi, dmi, rsi_1h, smc)
+
+    rank_order = {"A+_BUY": 5, "A+_SELL": 5, "B+_BUY": 4, "B+_SELL": 4, "PULLBACK": 3, "WATCH": 2, "NO-TRADE": 1}
+    best = max(
+        (buy_eval, sell_eval),
+        key=lambda e: (rank_order.get(e["cycle_status"], 0), e["score"], e["rr_struct"] if e["rr_struct"] is not None else -1.0),
+    )
+    status = best["cycle_status"]
+    prec = _precision_for(closed_bar["close"])
+
+    atr15 = dmi["atr15"]
+    entry_est = best["entry_est"]
+    extension_atr: float | None = None
+    is_extended: bool | None = None
+    if atr15 is not None and atr15 > 0 and entry_est is not None:
+        drift = (live_5m["close"] - entry_est) if best["direction"] == "BUY" else (entry_est - live_5m["close"])
+        extension_atr = round(drift / atr15, 2)
+        is_extended = bool(extension_atr > 0.40)
+
+    # Pre-stage trigger zone for PULLBACK candidates (prepare chart BEFORE breakout)
+    pre_stage_watch: str | None = None
+    if status == "PULLBACK":
+        if best["direction"] == "BUY":
+            zone = smc["nearest_bull_fvg"]
+            zone_txt = f"FVG {zone['bottom']:.{prec}f}-{zone['top']:.{prec}f}" if zone else f"Tenkan {ichi['tenkan']:.{prec}f}"
+            pre_stage_watch = f"Rebond {zone_txt} (Tenkan {ichi['tenkan']:.{prec}f}) ou cassure {smc['swing_high_20']:.{prec}f}"
+        else:
+            zone = smc["nearest_bear_fvg"]
+            zone_txt = f"FVG {zone['bottom']:.{prec}f}-{zone['top']:.{prec}f}" if zone else f"Tenkan {ichi['tenkan']:.{prec}f}"
+            pre_stage_watch = f"Rejet {zone_txt} (Tenkan {ichi['tenkan']:.{prec}f}) ou cassure {smc['swing_low_20']:.{prec}f}"
+
+    if status.startswith(("A+", "B+")):
+        ext_warn = f" [ÉTIRE {extension_atr:+.2f} ATR]" if is_extended else ""
+        note = f"VALIDÉ ({best['trigger_kind']}) | SL {_fmt_num(best['sl_est'], prec)} -> TP1 {_fmt_num(best['tp1_est'], prec)}{ext_warn}"
+    elif status == "PULLBACK":
+        need = "bougie VERTE fermée" if best["direction"] == "BUY" else "bougie ROUGE fermée"
+        note = f"Repli {best['direction']} -> attend {need} | {pre_stage_watch}"
+    else:
+        reasons = []
+        if ichi["state"] == "IN_KUMO":
+            reasons.append("Brouillard (Nuage)")
+        if dmi["adx"] is None:
+            reasons.append("ADX N/D")
+        elif dmi["adx"] < 23.0:
+            adx_str = f"{dmi['adx']:.2f}" if dmi["adx"] >= 22.90 else f"{dmi['adx']:.1f}"
+            reasons.append(f"ADX {adx_str}<23")
+        if rsi_1h is None:
+            reasons.append("RSI1h N/D")
+        elif not (25.0 <= rsi_1h <= 68.0):
+            reasons.append(f"RSI 1h={rsi_1h:.0f}")
+        if best["has_confirm_trigger"] and best["rr_struct"] is not None and best["rr_struct"] < 2.0:
+            reasons.append(f"Obstacle {_fmt_num(best['obstacle'], prec)} (R:R {best['rr_struct']:.1f}<2)")
+        elif not best["has_confirm_trigger"] and not reasons:
+            reasons.append("Attente bougie fermée")
+        note = ", ".join(reasons)
+
+    closed_ts = datetime.fromtimestamp(closed_bar["ts"], tz=timezone.utc).strftime("%H:%M UTC")
+    return {
+        "rank": meta.get("rank"),
+        "name": meta["name"],
+        "symbol": meta["symbol"],
+        "deriv_code": meta["deriv_code"],
+        "status": status,
+        "bias": best["direction"],
+        "score": best["score"],
+        "closed_bar_utc": closed_ts,
+        "closed_price": round(closed_bar["close"], prec),
+        "live_price": round(live_5m["close"], prec),
+        "kumo_state": ichi["state"],
+        "tenkan": round(ichi["tenkan"], prec),
+        "kijun": round(ichi["kijun"], prec),
+        "adx": dmi["adx"],
+        "atr15": round(atr15, prec) if atr15 is not None else None,
+        "rsi_1h": rsi_1h,
+        "ceiling_20": round(smc["swing_high_20"], prec),
+        "floor_20": round(smc["swing_low_20"], prec),
+        "obstacle": round(best["obstacle"], prec) if best["obstacle"] is not None else None,
+        "entry_est": round(entry_est, prec) if entry_est is not None else None,
+        "sl_est": round(best["sl_est"], prec) if best["sl_est"] is not None else None,
+        "tp1_est": round(best["tp1_est"], prec) if best["tp1_est"] is not None else None,
+        "tp2_est": round(best["tp2_est"], prec) if best["tp2_est"] is not None else None,
+        "rr_struct": best["rr_struct"],
+        "extension_atr": extension_atr,
+        "is_extended": is_extended,
+        "pre_stage_watch": pre_stage_watch,
+        "candle_ok": best["candle_ok"],
+        "trigger_kind": best["trigger_kind"],
+        "note": note,
+    }
+
+
+def run_once(watchlist: list[dict[str, Any]]) -> dict[str, Any]:
+    """Execute one full 14-symbol scan and persist JSON output."""
+    t0 = time.monotonic()
+    raw_data = asyncio.run(fetch_all_market_data(watchlist))
+    results = [
+        analyze_symbol(item, raw_data.get((item["symbol"], "5"), []), raw_data.get((item["symbol"], "60"), []))
+        for item in watchlist
+    ]
+
+    priority = {"A+_BUY": 5, "A+_SELL": 5, "B+_BUY": 4, "B+_SELL": 4, "PULLBACK": 3, "WATCH": 2, "NO-TRADE": 1}
+    results.sort(
+        key=lambda r: (
+            priority.get(r["status"], 0),
+            r["score"],
+            r["adx"] if r.get("adx") is not None else -1.0,
+        ),
+        reverse=True,
+    )
+
+    elapsed = round(time.monotonic() - t0, 2)
+    a_plus = [r for r in results if r["status"].startswith("A+")]
+    b_plus = [r for r in results if r["status"].startswith("B+")]
+    pullbacks = [r for r in results if r["status"] == "PULLBACK"]
+    watches = [r for r in results if r["status"] == "WATCH"]
+
+    payload = {
+        "scanner_version": "v2.3",
+        "scan_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "elapsed_s": elapsed,
+        "symbols_fetched": sum(1 for item in watchlist if (item["symbol"], "5") in raw_data),
+        "total_symbols": len(watchlist),
+        "a_plus_count": len(a_plus),
+        "b_plus_count": len(b_plus),
+        "pullback_count": len(pullbacks),
+        "watch_count": len(watches),
+        "actionable": a_plus + b_plus,
+        "results": results,
+    }
+    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    OUTPUT_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return payload
+
+
+def print_summary(payload: dict[str, Any]) -> None:
+    """Print concise scan table preserving strict N/D formatting."""
+    print(
+        f"RADAR v2.2 (14 DERIV) | {payload['scan_utc']} | {payload['symbols_fetched']}/14 en {payload['elapsed_s']}s | "
+        f"A+: {payload['a_plus_count']} | B+: {payload['b_plus_count']} | PULLBACK: {payload['pullback_count']} | WATCH: {payload['watch_count']}"
+    )
+    print("-" * 108)
+    print(f"{'Statut':<9} {'Sc':>3} {'Symbole':<20} {'Fermé':>10} {'Nuage':<10} {'ADX':>5} {'RSI1h':>5} {'R:R':>4}  Note")
+    print("-" * 108)
+    for r in payload["results"]:
+        price_txt = str(r["closed_price"]) if r.get("closed_price") is not None else "N/D"
+        adx_txt = f"{r['adx']:.1f}" if r.get("adx") is not None else "N/D"
+        rsi_txt = f"{r['rsi_1h']:.0f}" if r.get("rsi_1h") is not None else "N/D"
+        rr_txt = f"{r['rr_struct']:.1f}" if r.get("rr_struct") is not None else "N/D"
+        print(
+            f"{r['status']:<9} {r['score']:>3} {r['name']:<20.20} "
+            f"{price_txt:>10} {r.get('kumo_state', 'N/D'):<10} "
+            f"{adx_txt:>5} {rsi_txt:>5} {rr_txt:>4}  {r.get('note', '')}"
+        )
+
+
+def _append_watcher_log(line: str) -> None:
+    WATCHER_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with WATCHER_LOG_PATH.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def run_watch(watchlist: list[dict[str, Any]], max_cycles: int) -> int:
+    """Silently scan every 5m close (`0%` LLM quota) and exit 0 on fresh, non-extended A+ or B+ hit."""
+    already_alerted: set[tuple[str, str]] = set()
+    if OUTPUT_PATH.exists():
+        try:
+            prev = json.loads(OUTPUT_PATH.read_text(encoding="utf-8"))
+            for h in prev.get("actionable", []):
+                if h.get("symbol") and h.get("closed_bar_utc"):
+                    already_alerted.add((str(h["symbol"]), str(h["closed_bar_utc"])))
+        except Exception:
+            pass
+
+    for cycle in range(1, max_cycles + 1):
+        try:
+            payload = run_once(watchlist)
+            hits = payload["actionable"]
+            fresh_hits = [
+                h
+                for h in hits
+                if (str(h.get("symbol")), str(h.get("closed_bar_utc"))) not in already_alerted
+                and not h.get("is_extended")
+            ]
+            for h in hits:
+                if h.get("symbol") and h.get("closed_bar_utc"):
+                    already_alerted.add((str(h["symbol"]), str(h["closed_bar_utc"])))
+
+            top = payload["results"][0] if payload["results"] else {}
+            log_line = (
+                f"{payload['scan_utc']} | Cycle {cycle}/{max_cycles} | "
+                f"{payload['symbols_fetched']}/14 ({payload['elapsed_s']}s) | "
+                f"A+:{payload['a_plus_count']} B+:{payload['b_plus_count']} "
+                f"PB:{payload['pullback_count']} W:{payload['watch_count']} | "
+                f"Top:{top.get('deriv_code', 'N/D')}:{top.get('status', 'N/D')}({top.get('score', 0)})"
+            )
+            _append_watcher_log(log_line)
+
+            if fresh_hits:
+                print(f"ALERTE_SENTINELLE_DECLENCHEE (Cycle {cycle}/{max_cycles})")
+                print_summary(payload)
+                print("-" * 108)
+                for h in fresh_hits:
+                    ext_txt = f"{h['extension_atr']:+.2f}ATR" if h.get("extension_atr") is not None else "N/D"
+                    warn_txt = " | ETIRE>0.4ATR(EXPIRÉ/REPLI)" if h.get("is_extended") else ""
+                    print(
+                        f"SETUP_PRET | {h['symbol']} ({h['name']}) | {h['status']} | "
+                        f"Entry={h['entry_est']} Live={h.get('live_price', 'N/D')} ({ext_txt}) "
+                        f"SL={h['sl_est']} TP1={h['tp1_est']} TP2={h['tp2_est']} "
+                        f"R:R={h['rr_struct']} | {h['trigger_kind']}{warn_txt}"
+                    )
+                sys.stdout.flush()
+                return 0
+        except Exception as exc:
+            err_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            _append_watcher_log(f"{err_utc} | Cycle {cycle}/{max_cycles} | ERREUR: {type(exc).__name__}: {exc}")
+
+        if cycle < max_cycles:
+            sleep_s = (300.0 - (time.time() % 300.0)) + 4.0
+            time.sleep(sleep_s)
+
+    print(f"SENTINELLE_FIN_CYCLES ({max_cycles} cycles sans setup A+/B+)")
+    sys.stdout.flush()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Radar Zéro-Quota & Sentinelle Autonome 14 Indices Deriv")
+    parser.add_argument("--watch", action="store_true", help="Surveille chaque clôture 5m et réveille l'agent dès A+ ou B+")
+    parser.add_argument("--max-cycles", type=int, default=24, help="Nombre max de bougies 5m en mode --watch (défaut: 24)")
+    args = parser.parse_args()
+
+    watchlist = load_verified_deriv_watchlist()
+    if args.watch:
+        return run_watch(watchlist, max_cycles=max(1, args.max_cycles))
+
+    payload = run_once(watchlist)
+    print_summary(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

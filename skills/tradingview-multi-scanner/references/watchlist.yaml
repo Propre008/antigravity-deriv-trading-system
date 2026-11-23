@@ -1,0 +1,227 @@
+# Customizable Multi-Index Watchlist for TradingView Multi-Scanner
+# Recommendation: scan 3 to 8 symbols per browser pass (~20-40s per symbol).
+# For all 14 Deriv CFD (< $1 est. min-lot margin) indices, run in 2 passes (batch: 1 = #1-#7, batch: 2 = #8-#14).
+#
+# Truthfulness / Verification Status (Updated 2026-11-22 ~07:08 UTC):
+# - ALL 14 Deriv CFD symbols below have been LIVE-VERIFIED in TradingView Symbol Search and loaded on 5m (`verified: true`).
+# - TradingView uses full `DERIV:<NAME>` tickers (NOT Deriv's short API codes, preserved under `deriv_code`).
+# - `est_min_margin_usd` = Price * min_lot * contract_size / max_leverage, estimated on 2026-11-22 (~00:50 UTC)
+#   from deriv.com/trading-specifications + dtrader.deriv.com live prices. Margin varies dynamically with spot price.
+
+default_basket:
+  deriv_cfd_under_1usd:
+    # Ranked #1 -> #14 by estimated typical daily USD move at min lot (highest risk/movement first)
+    - rank: 1
+      name: "Volatility 50 (1s) Index"
+      symbol: "DERIV:VOLATILITY_50_1S_INDEX"
+      deriv_code: "1HZ50V"
+      tv_search: "Volatility 50 (1s) Index"
+      verified: true
+      batch: 1
+      min_lot: 0.005
+      contract_size: 1
+      max_leverage: 3000
+      margin_req_pct: 0.03
+      est_min_margin_usd: 0.37
+      profile: "50% constant vol, 1 tick/1s"
+
+    - rank: 2
+      name: "Volatility 100 Index"
+      symbol: "DERIV:VOLATILITY_100_INDEX"
+      deriv_code: "R_100"
+      tv_search: "Volatility 100 Index"
+      verified: true
+      batch: 1
+      min_lot: 1
+      contract_size: 1
+      max_leverage: 1000
+      margin_req_pct: 0.10
+      est_min_margin_usd: 0.55
+      profile: "100% constant vol, 1 tick/2s"
+
+    - rank: 3
+      name: "Step Index"
+      symbol: "DERIV:STEP_INDEX"
+      deriv_code: "STEP_INDEX"
+      tv_search: "STEP_INDEX"
+      verified: true
+      batch: 1
+      min_lot: 0.1
+      contract_size: 10
+      max_leverage: 10000
+      margin_req_pct: 0.01
+      est_min_margin_usd: 0.73
+      profile: "Fixed 0.1 step, equal up/down, 24/7"
+
+    - rank: 4
+      name: "Volatility 10 (1s) Index"
+      symbol: "DERIV:VOLATILITY_10_1S_INDEX"
+      deriv_code: "1HZ10V"
+      tv_search: "Volatility 10 (1s) Index"
+      verified: true
+      batch: 1
+      min_lot: 0.5
+      contract_size: 1
+      max_leverage: 5000
+      margin_req_pct: 0.02
+      est_min_margin_usd: 0.97
+      profile: "10% constant vol, 1 tick/1s (borderline ~$0.97)"
+
+    - rank: 5
+      name: "Volatility 15 (1s) Index"
+      symbol: "DERIV:VOLATILITY_15_1S_INDEX"
+      deriv_code: "1HZ15V"
+      tv_search: "Volatility 15 (1s) Index"
+      verified: true
+      batch: 1
+      min_lot: 0.2
+      contract_size: 1
+      max_leverage: 3000
+      margin_req_pct: 0.03
+      est_min_margin_usd: 0.97
+      profile: "15% constant vol, 1 tick/1s (~$0.87-$0.97)"
+
+    - rank: 6
+      name: "Volatility 30 (1s) Index"
+      symbol: "DERIV:VOLATILITY_30_1S_INDEX"
+      deriv_code: "1HZ30V"
+      tv_search: "Volatility 30 (1s) Index"
+      verified: true
+      batch: 1
+      min_lot: 0.2
+      contract_size: 1
+      max_leverage: 2000
+      margin_req_pct: 0.05
+      est_min_margin_usd: 0.66
+      profile: "30% constant vol, 1 tick/1s"
+
+    - rank: 7
+      name: "Volatility 25 Index"
+      symbol: "DERIV:VOLATILITY_25_INDEX"
+      deriv_code: "R_25"
+      tv_search: "Volatility 25 Index"
+      verified: true
+      batch: 1
+      min_lot: 0.5
+      contract_size: 1
+      max_leverage: 4000
+      margin_req_pct: 0.03
+      est_min_margin_usd: 0.37
+      profile: "25% constant vol, 1 tick/2s"
+
+    - rank: 8
+      name: "Volatility 75 Index"
+      symbol: "DERIV:VOLATILITY_75_INDEX"
+      deriv_code: "R_75"
+      tv_search: "Volatility 75 Index"
+      verified: true
+      batch: 2
+      min_lot: 0.01
+      contract_size: 1
+      max_leverage: 1000
+      margin_req_pct: 0.10
+      est_min_margin_usd: 0.39
+      profile: "75% constant vol, 1 tick/2s"
+
+    - rank: 9
+      name: "Volatility 10 Index"
+      symbol: "DERIV:VOLATILITY_10_INDEX"
+      deriv_code: "R_10"
+      tv_search: "Volatility 10 Index"
+      verified: true
+      batch: 2
+      min_lot: 0.5
+      contract_size: 1
+      max_leverage: 5000
+      margin_req_pct: 0.02
+      est_min_margin_usd: 0.49
+      profile: "10% constant vol, 1 tick/2s"
+
+    - rank: 10
+      name: "Volatility 50 Index"
+      symbol: "DERIV:VOLATILITY_50_INDEX"
+      deriv_code: "R_50"
+      tv_search: "Volatility 50 Index"
+      verified: true
+      batch: 2
+      min_lot: 4
+      contract_size: 1
+      max_leverage: 2500
+      margin_req_pct: 0.04
+      est_min_margin_usd: 0.13
+      profile: "50% constant vol, 1 tick/2s"
+
+    - rank: 11
+      name: "Volatility 75 (1s) Index"
+      symbol: "DERIV:VOLATILITY_75_1S_INDEX"
+      deriv_code: "1HZ75V"
+      tv_search: "Volatility 75 (1s) Index"
+      verified: true
+      batch: 2
+      min_lot: 0.05
+      contract_size: 1
+      max_leverage: 2000
+      margin_req_pct: 0.05
+      est_min_margin_usd: 0.10
+      profile: "75% constant vol, 1 tick/1s"
+
+    - rank: 12
+      name: "Jump 10 Index"
+      symbol: "DERIV:JUMP_10_INDEX"
+      deriv_code: "JD10"
+      tv_search: "Jump 10 Index"
+      verified: true
+      batch: 2
+      min_lot: 0.01
+      contract_size: 1
+      max_leverage: 2500
+      margin_req_pct: 0.04
+      est_min_margin_usd: 0.36
+      profile: "10% vol + ~3 jumps/hr (~30x normal vol)"
+
+    - rank: 13
+      name: "Jump 75 Index"
+      symbol: "DERIV:JUMP_75_INDEX"
+      deriv_code: "JD75"
+      tv_search: "Jump 75 Index"
+      verified: true
+      batch: 2
+      min_lot: 0.01
+      contract_size: 1
+      max_leverage: 400
+      margin_req_pct: 0.25
+      est_min_margin_usd: 0.10
+      profile: "75% vol + ~3 jumps/hr (~30x normal vol)"
+
+    - rank: 14
+      name: "Jump 100 Index"
+      symbol: "DERIV:JUMP_100_INDEX"
+      deriv_code: "JD100"
+      tv_search: "Jump 100 Index"
+      verified: true
+      batch: 2
+      min_lot: 0.1
+      contract_size: 1
+      max_leverage: 250
+      margin_req_pct: 0.40
+      est_min_margin_usd: 0.02
+      profile: "100% vol + ~3 jumps/hr (~30x normal vol)"
+
+  indices_commodities_crypto:
+    - symbol: "OANDA:XAUUSD"
+      verified: false
+      notes: "Gold / USD (session Londres & New York)"
+    - symbol: "CAPITALCOM:US100"
+      verified: false
+      notes: "Nasdaq 100 (or TVC:NDQ / CME_MINI:NQ1!)"
+    - symbol: "BINANCE:BTCUSDT"
+      verified: false
+      notes: "Bitcoin / USDT (24/7)"
+
+scan_defaults:
+  triage_timeframe: "5m"
+  drilldown_timeframes: ["4h", "1h", "15m", "5m", "1m"]
+  max_symbols_per_pass: 8
+  split_batches_for_14: true
+  max_drilldown_candidates: 2
+  monitor_interval_seconds: 180

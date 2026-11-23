@@ -1,0 +1,1 @@
+trade_id,opened_at_utc,closed_at_utc,symbol,asset_family,direction,status,session,mode,timeframe,quantum_score,adx,mtf_alignment,entry_price,sl_price,tp1_price,tp2_price,exit_price,risk_usd,lot_size,planned_rr,realized_r,pnl_usd,mfe_r,mae_r,grade,rule_followed,mistake_tag,screenshot_before,screenshot_after,notes_file,notes_short
