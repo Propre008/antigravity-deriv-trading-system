@@ -24,7 +24,7 @@ from scripts.scan_14_deriv import (
     run_once_async,
 )
 
-app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.4.0")
+app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.5.0")
 store = CloudStateStore()
 
 SYMBOL_ALIASES = {
@@ -233,7 +233,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "service": "antigravity-deriv-sniper",
-        "version": "v2.4-cloud",
+        "version": "v2.5-cloud",
         "blob_configured": store.has_blob,
     }
 
@@ -269,6 +269,96 @@ async def api_chart_png(symbol: str = Query(..., description="Deriv code ou symb
     bundle = prepare_chart_bundle(item, raw.get((item["symbol"], "5"), []), raw.get((item["symbol"], "60"), []))
     png_bytes = render_chart_png(bundle)
     return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.api_route("/api/antigravity-signal", methods=["GET", "POST"])
+async def api_antigravity_signal(
+    symbol: str = Query(..., description="Code Deriv ou symbole TradingView"),
+    verdict: str = Query(default="VALIDE_VISUEL", description="VALIDE_VISUEL | DETECTE | REJETE_VISUEL | INFO"),
+    comment: str = Query(default="", description="Analyse de l'agent Antigravity depuis le chat"),
+    key: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    """Push an Antigravity Chat Agent verified signal + PNG chart directly to Telegram."""
+    _check_cron_auth(key, authorization)
+    watchlist = load_verified_deriv_watchlist()
+    item = _resolve_watchlist_item(symbol, watchlist)
+    if not item:
+        raise HTTPException(status_code=404, detail=f"Indice inconnu: {symbol}")
+
+    chat_id = _env("TELEGRAM_CHAT_ID")
+    if not chat_id:
+        raise HTTPException(status_code=503, detail="TELEGRAM_CHAT_ID non configure")
+
+    raw = await fetch_all_market_data([item])
+    bundle = prepare_chart_bundle(item, raw.get((item["symbol"], "5"), []), raw.get((item["symbol"], "60"), []))
+    r = bundle["analysis"]
+    png_bytes = render_chart_png(bundle)
+
+    v_map = {
+        "VALIDE_VISUEL": "✅ VALIDÉ PAR ANTIGRAVITY (CHAT + VÉRIFICATION VISUELLE)",
+        "DETECTE": "🛰️ DÉTECTÉ EN DIRECT PAR SENTINELLE ANTIGRAVITY (CHAT)",
+        "REJETE_VISUEL": "⛔ REJETÉ PAR ANTIGRAVITY APRÈS VÉRIFICATION VISUELLE",
+        "INFO": "🧠 ANALYSE EN DIRECT D'ANTIGRAVITY (CHAT)",
+    }
+    v_header = v_map.get(verdict.upper(), f"🧠 SIGNAL ANTIGRAVITY ({html.escape(verdict)})")
+    lot_sugg = r.get("suggested_lot_2usd")
+    est_risk = r.get("est_risk_at_suggested_lot")
+    min_risk = r.get("min_lot_risk_usd")
+    lot_line = (
+        f"💰 <b>Lot conseillé ($2) :</b> <code>{lot_sugg}</code> "
+        f"(Risque ≈ <code>${est_risk:.2f}</code> | Lot min = <code>${min_risk:.2f}</code>)\n"
+        if None not in (lot_sugg, est_risk, min_risk)
+        else ""
+    )
+    comment_line = f"\n💬 <b>Note Antigravity :</b> <i>{html.escape(comment)}</i>\n" if comment.strip() else "\n"
+    caption = (
+        f"🧠 <b>NOTIFICATION DIRECTE D'ANTIGRAVITY (DU CHAT)</b>\n"
+        f"{v_header}\n\n"
+        f"📌 <b>{html.escape(str(r['name']))}</b> (<code>{html.escape(str(r['deriv_code']))}</code>) | "
+        f"<b>{html.escape(str(r['status']))}</b> ({r['score']}/100)\n"
+        f"• <b>Entrée / Fermé ({html.escape(str(r.get('closed_bar_utc', 'N/D')))}) :</b> <code>{r.get('entry_est')}</code> "
+        f"(Live : <code>{r.get('live_price')}</code>)\n"
+        f"• <b>SL :</b> <code>{r.get('sl_est')}</code> | <b>TP1 (2.0R) :</b> <code>{r.get('tp1_est')}</code> | "
+        f"<b>TP2 (2.5R) :</b> <code>{r.get('tp2_est')}</code>\n"
+        f"{lot_line}"
+        f"⚙️ <b>Moteur :</b> {html.escape(str(r.get('kumo_state')))} | <code>ADX {r.get('adx')}</code> | "
+        f"<code>RSI 1h {r.get('rsi_1h')}</code> | <code>R:R {r.get('rr_struct')}</code>"
+        f"{comment_line}"
+    )[:1024]
+    markup = {
+        "inline_keyboard": [[{"text": f"📈 Ouvrir {r['deriv_code']} sur TradingView", "url": tv_chart_url(r["symbol"])}]]
+    }
+
+    sent_photo = False
+    try:
+        sent_photo = await send_telegram_photo(
+            chat_id,
+            png_bytes,
+            caption=caption,
+            filename=f"ANTIGRAVITY_{r['deriv_code']}_5m.png",
+            reply_markup=markup,
+        )
+    except Exception:
+        sent_photo = False
+
+    sent_text = False
+    if not sent_photo:
+        sent_text = await send_telegram_message(chat_id, caption, reply_markup=markup)
+
+    return JSONResponse(
+        {
+            "ok": bool(sent_photo or sent_text),
+            "source": "antigravity-chat-agent",
+            "verdict": verdict.upper(),
+            "symbol": r["symbol"],
+            "deriv_code": r["deriv_code"],
+            "status": r["status"],
+            "score": r["score"],
+            "sent_photo": sent_photo,
+            "sent_text": sent_text,
+        }
+    )
 
 
 @app.get("/api/scan")

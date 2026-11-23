@@ -216,6 +216,15 @@ class TestCloudApi(unittest.TestCase):
             self.assertTrue(sent_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
             self.assertIn("Volatility 50 Index", mocked_photo.await_args.kwargs["caption"])
 
+            r_ag = self.client.post(
+                "/api/antigravity-signal?symbol=R_50&verdict=VALIDE_VISUEL&comment=Validation+visuelle+OK&key=test-cron-secret"
+            )
+            self.assertEqual(r_ag.status_code, 200)
+            self.assertTrue(r_ag.json()["ok"])
+            self.assertTrue(r_ag.json()["sent_photo"])
+            self.assertIn("NOTIFICATION DIRECTE D'ANTIGRAVITY (DU CHAT)", mocked_photo.await_args.kwargs["caption"])
+            self.assertIn("Validation visuelle OK", mocked_photo.await_args.kwargs["caption"])
+
     def test_v24_strict_adx_bos_body_and_min_lot_risk_filter(self) -> None:
         from scripts.scan_14_deriv import _evaluate_direction, compute_lot_risk
 
