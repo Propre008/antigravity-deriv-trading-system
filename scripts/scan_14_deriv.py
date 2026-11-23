@@ -592,6 +592,7 @@ def analyze_symbol(
             "deriv_code": meta["deriv_code"],
             "status": "NO-TRADE",
             "score": 0,
+            "closed_bar_ts": None,
             "closed_price": None,
             "kumo_state": "N/D",
             "adx": None,
@@ -678,6 +679,7 @@ def analyze_symbol(
         "status": status,
         "bias": best["direction"],
         "score": best["score"],
+        "closed_bar_ts": int(closed_bar["ts"]),
         "closed_bar_utc": closed_ts,
         "closed_price": round(closed_bar["close"], prec),
         "live_price": round(live_5m["close"], prec),
@@ -704,10 +706,10 @@ def analyze_symbol(
     }
 
 
-def run_once(watchlist: list[dict[str, Any]]) -> dict[str, Any]:
-    """Execute one full 14-symbol scan and persist JSON output."""
+async def run_once_async(watchlist: list[dict[str, Any]], persist: bool = True) -> dict[str, Any]:
+    """Execute one full 14-symbol scan asynchronously (safe inside FastAPI/Vercel)."""
     t0 = time.monotonic()
-    raw_data = asyncio.run(fetch_all_market_data(watchlist))
+    raw_data = await fetch_all_market_data(watchlist)
     results = [
         analyze_symbol(item, raw_data.get((item["symbol"], "5"), []), raw_data.get((item["symbol"], "60"), []))
         for item in watchlist
@@ -742,15 +744,21 @@ def run_once(watchlist: list[dict[str, Any]]) -> dict[str, Any]:
         "actionable": a_plus + b_plus,
         "results": results,
     }
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    if persist:
+        OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        OUTPUT_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return payload
+
+
+def run_once(watchlist: list[dict[str, Any]], persist: bool = True) -> dict[str, Any]:
+    """Execute one full 14-symbol scan synchronously (CLI wrapper)."""
+    return asyncio.run(run_once_async(watchlist, persist=persist))
 
 
 def print_summary(payload: dict[str, Any]) -> None:
     """Print concise scan table preserving strict N/D formatting."""
     print(
-        f"RADAR v2.2 (14 DERIV) | {payload['scan_utc']} | {payload['symbols_fetched']}/14 en {payload['elapsed_s']}s | "
+        f"RADAR {payload.get('scanner_version', 'v2.3')} (14 DERIV) | {payload['scan_utc']} | {payload['symbols_fetched']}/14 en {payload['elapsed_s']}s | "
         f"A+: {payload['a_plus_count']} | B+: {payload['b_plus_count']} | PULLBACK: {payload['pullback_count']} | WATCH: {payload['watch_count']}"
     )
     print("-" * 108)

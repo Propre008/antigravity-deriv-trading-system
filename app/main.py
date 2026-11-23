@@ -1,0 +1,552 @@
+"""FastAPI cloud application for Antigravity Deriv Sniper (Vercel Hobby + Telegram)."""
+
+from __future__ import annotations
+
+import html
+import os
+import secrets
+import time
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+
+from app.storage import CloudStateStore
+from scripts.journal import fmt_num, fmt_signed
+from scripts.scan_14_deriv import load_verified_deriv_watchlist, run_once_async
+
+app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.3.0")
+store = CloudStateStore()
+
+SYMBOL_ALIASES = {
+    "V10": "R_10",
+    "V25": "R_25",
+    "V50": "R_50",
+    "V75": "R_75",
+    "V100": "R_100",
+    "STEP": "STEP_INDEX",
+    "J10": "JD10",
+    "J75": "JD75",
+    "J100": "JD100",
+}
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def tv_chart_url(symbol: str) -> str:
+    chart_id = _env("TRADINGVIEW_CHART_ID", "mxReXvBq")
+    return f"https://www.tradingview.com/chart/{chart_id}/?symbol={quote(symbol, safe='')}"
+
+
+def _base_app_url(request: Request | None = None) -> str:
+    prod_host = _env("VERCEL_PROJECT_PRODUCTION_URL") or _env("VERCEL_URL")
+    if prod_host:
+        return prod_host if prod_host.startswith("http") else f"https://{prod_host}"
+    if request is not None:
+        return str(request.base_url).rstrip("/")
+    return "https://antigravity-deriv-sniper.vercel.app"
+
+
+def _resolve_watchlist_item(query: str, watchlist: list[dict[str, Any]]) -> dict[str, Any] | None:
+    q = query.strip().upper()
+    q = SYMBOL_ALIASES.get(q, q)
+    for item in watchlist:
+        if q in (str(item.get("deriv_code", "")).upper(), str(item.get("symbol", "")).upper()):
+            return item
+    for item in watchlist:
+        if q in str(item.get("name", "")).upper() or q in str(item.get("symbol", "")).upper():
+            return item
+    return None
+
+
+def _check_cron_auth(key: str | None, authorization: str | None) -> None:
+    expected = _env("CRON_SECRET")
+    if not expected:
+        raise HTTPException(status_code=503, detail="CRON_SECRET non configure sur le serveur")
+    token = (key or "").strip()
+    if not token and authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    if not token or not secrets.compare_digest(token, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+async def send_telegram_message(
+    chat_id: str | int,
+    text: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> bool:
+    token = _env("TELEGRAM_BOT_TOKEN")
+    if not token:
+        return False
+    payload: dict[str, Any] = {
+        "chat_id": str(chat_id),
+        "text": text[:4000],
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        resp = await client.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload)
+        resp.raise_for_status()
+        return bool(resp.json().get("ok"))
+
+
+def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    tier = html.escape(str(row.get("status", "")))
+    name = html.escape(str(row.get("name", "")))
+    code = html.escape(str(row.get("deriv_code", "")))
+    bar_utc = html.escape(str(row.get("closed_bar_utc", "N/D")))
+    ext = row.get("extension_atr")
+    ext_txt = f"{ext:+.2f} ATR" if ext is not None else "N/D"
+    kumo = html.escape(str(row.get("kumo_state", "N/D")))
+    trig = html.escape(str(row.get("trigger_kind", "N/D")))
+
+    msg = (
+        f"🚨 <b>TICKET INSTANTANÉ — {tier} ({row.get('score', 0)}/100)</b>\n"
+        f"📌 <b>{name}</b> (<code>{code}</code>) | <code>5m</code> ({bar_utc})\n\n"
+        f"• <b>Entrée clôture :</b> <code>{row.get('entry_est')}</code> (Live : <code>{row.get('live_price')}</code>, {ext_txt})\n"
+        f"• <b>Stop Loss (SL) :</b> <code>{row.get('sl_est')}</code>\n"
+        f"• <b>TP1 (2.0R) :</b> <code>{row.get('tp1_est')}</code>\n"
+        f"• <b>TP2 (2.5R) :</b> <code>{row.get('tp2_est')}</code>\n\n"
+        f"⚙️ <b>Moteur :</b> {kumo} | <code>ADX {row.get('adx')}</code> | <code>RSI 1h {row.get('rsi_1h')}</code> | <code>R:R {row.get('rr_struct')}</code>\n"
+        f"🎯 <b>Déclencheur :</b> {trig}\n\n"
+        f"🛡️ <i>Rappel Prop-Firm ($10 / 1R=$2) : vérifie sur MT5 que la perte sur SL ≤ $2.00 et vérifie qu'aucun vieux FVG opposé ne bloque TP1.</i>"
+    )
+    markup = {
+        "inline_keyboard": [[{"text": f"📈 Vérifier {row.get('deriv_code')} sur TradingView", "url": tv_chart_url(row["symbol"])}]]
+    }
+    return msg, markup
+
+
+def _format_radar_summary(payload: dict[str, Any], header_label: str = "RADAR CLOUD 14 INDICES DERIV") -> str:
+    results = payload.get("results", [])
+    lines = [
+        f"🛰️ <b>{html.escape(header_label)}</b>",
+        f"🕒 {html.escape(str(payload.get('scan_utc')))} | {payload.get('symbols_fetched')}/14 en {payload.get('elapsed_s')}s",
+        f"🟢 A+: <b>{payload.get('a_plus_count', 0)}</b> | 🔵 B+: <b>{payload.get('b_plus_count', 0)}</b> | 🟡 Pullback: <b>{payload.get('pullback_count', 0)}</b> | 👀 Watch: <b>{payload.get('watch_count', 0)}</b>",
+        "",
+    ]
+    emoji_map = {
+        "A+_BUY": "🟢",
+        "A+_SELL": "🟢",
+        "B+_BUY": "🔵",
+        "B+_SELL": "🔵",
+        "PULLBACK": "🟡",
+        "WATCH": "👀",
+        "NO-TRADE": "⚪",
+    }
+    for r in results[:10]:
+        st = str(r.get("status", "NO-TRADE"))
+        em = emoji_map.get(st, "⚪")
+        code = html.escape(str(r.get("deriv_code", "")))
+        adx = f"{r['adx']:.1f}" if r.get("adx") is not None else "N/D"
+        rsi = f"{r['rsi_1h']:.0f}" if r.get("rsi_1h") is not None else "N/D"
+        rr = f"{r['rr_struct']:.1f}" if r.get("rr_struct") is not None else "N/D"
+        note = html.escape(str(r.get("pre_stage_watch") or r.get("note") or ""))[:95]
+        lines.append(f"{em} <b>{st}</b> <code>{code}</code> ({r.get('score')}) | Prix <code>{r.get('closed_price')}</code> | ADX {adx} | RSI1h {rsi} | R:R {rr}")
+        if st in ("A+_BUY", "A+_SELL", "B+_BUY", "B+_SELL", "PULLBACK") and note:
+            lines.append(f"   ↳ <i>{note}</i>")
+    return "\n".join(lines)
+
+
+def _format_stats_message(s: dict[str, Any]) -> str:
+    pf = s["profit_factor"] if isinstance(s["profit_factor"], str) else fmt_num(s["profit_factor"], 2)
+    lines = [
+        f"💼 <b>{html.escape(str(s['account_name']))}</b>",
+        f"💰 <b>Equity :</b> <code>${s['equity_usd']:.2f}</code> ({fmt_signed(s['net_pnl_usd'], 2, '$')} / {fmt_signed(s['cum_r'], 2, '', 'R')})",
+        f"🎯 <b>Balles $2 (1R) :</b> <code>{s['bullets_left']}</code> | 🛡️ <b>Garde-fou :</b> <b>{s['guardrail_status']}</b>",
+        f"📊 <b>Trades :</b> {s['closed_count']} clos ({s['wins']}W / {s['losses']}L / {s['be']}BE) | {s['open_trades_count']} ouvert(s)",
+        f"📈 <b>WinRate :</b> {fmt_num(s['win_rate'], 1, '', '%')} | <b>PF :</b> {pf} | <b>Exp :</b> {fmt_signed(s['expectancy_r'], 2, '', 'R')}",
+    ]
+    open_list = s.get("open_trades", [])
+    if open_list:
+        lines.append("\n📂 <b>Positions ouvertes :</b>")
+        for t in open_list[-5:]:
+            lines.append(
+                f"• <code>{html.escape(t['trade_id'])}</code> {html.escape(t['symbol'])} {t['direction']} @ <code>{t['entry_price']}</code> (SL <code>{t['sl_price']}</code>)"
+            )
+    for w in s.get("warnings", []):
+        lines.append(f"⚠️ {html.escape(w)}")
+    return "\n".join(lines)
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "service": "antigravity-deriv-sniper",
+        "version": "v2.3-cloud",
+        "blob_configured": store.has_blob,
+    }
+
+
+@app.get("/api/live")
+async def api_live() -> dict[str, Any]:
+    watchlist = load_verified_deriv_watchlist()
+    payload = await run_once_async(watchlist, persist=False)
+    stats = await store.get_stats()
+    for r in payload["results"]:
+        r["tv_url"] = tv_chart_url(r["symbol"])
+    return {
+        "scan": payload,
+        "journal": {
+            "equity_usd": stats["equity_usd"],
+            "bullets_left": stats["bullets_left"],
+            "guardrail_status": stats["guardrail_status"],
+            "closed_count": stats["closed_count"],
+            "open_trades_count": stats["open_trades_count"],
+            "cum_r": stats["cum_r"],
+            "win_rate": stats["win_rate"],
+        },
+    }
+
+
+@app.get("/api/scan")
+async def api_scan(
+    key: str | None = Query(default=None),
+    force_test: int = Query(default=0),
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    _check_cron_auth(key, authorization)
+    watchlist = load_verified_deriv_watchlist()
+    payload = await run_once_async(watchlist, persist=False)
+    chat_id = _env("TELEGRAM_CHAT_ID")
+    now_ts = time.time()
+    alerts_sent: list[dict[str, Any]] = []
+    telegram_test_sent = False
+
+    if force_test == 1 and chat_id:
+        report = _format_radar_summary(payload, header_label="TEST LIVE VERCEL → TELEGRAM OK ✅")
+        top_item = payload["results"][0] if payload["results"] else None
+        markup = (
+            {"inline_keyboard": [[{"text": f"📈 Voir {top_item['deriv_code']} sur TradingView", "url": tv_chart_url(top_item["symbol"])}]]}
+            if top_item
+            else None
+        )
+        telegram_test_sent = await send_telegram_message(chat_id, report, reply_markup=markup)
+
+    fresh_candidates = [
+        h
+        for h in payload["actionable"]
+        if not h.get("is_extended")
+        and h.get("closed_bar_ts") is not None
+        and (now_ts - float(h["closed_bar_ts"])) < 600.0
+    ]
+
+    # Economy guard: ONLY touch Vercel Blob if there is an actual fresh non-extended A+/B+ candidate.
+    if fresh_candidates and chat_id:
+        sent_keys = await store.load_alerts()
+        sent_set = set(sent_keys)
+        new_keys_added = False
+
+        for hit in fresh_candidates:
+            dedup_key = f"{hit['symbol']}|{hit['closed_bar_ts']}"
+            if dedup_key in sent_set:
+                continue
+            msg, markup = _format_signal_ticket(hit)
+            ok = await send_telegram_message(chat_id, msg, reply_markup=markup)
+            if ok:
+                sent_keys.append(dedup_key)
+                sent_set.add(dedup_key)
+                new_keys_added = True
+                alerts_sent.append(
+                    {"symbol": hit["symbol"], "status": hit["status"], "entry": hit["entry_est"], "bar": hit["closed_bar_utc"]}
+                )
+
+        if new_keys_added:
+            await store.save_alerts(sent_keys)
+
+    top_row = payload["results"][0] if payload["results"] else {}
+    return JSONResponse(
+        {
+            "ok": True,
+            "scan_utc": payload["scan_utc"],
+            "elapsed_s": payload["elapsed_s"],
+            "symbols_fetched": payload["symbols_fetched"],
+            "a_plus_count": payload["a_plus_count"],
+            "b_plus_count": payload["b_plus_count"],
+            "pullback_count": payload["pullback_count"],
+            "alerts_sent": alerts_sent,
+            "telegram_test_sent": telegram_test_sent,
+            "top": {
+                "deriv_code": top_row.get("deriv_code"),
+                "status": top_row.get("status"),
+                "score": top_row.get("score"),
+            },
+        }
+    )
+
+
+async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tuple[str, dict[str, Any] | None]:
+    parts = text.strip().split()
+    cmd = parts[0].split("@")[0].lower() if parts else "/start"
+    args = parts[1:]
+    watchlist = load_verified_deriv_watchlist()
+
+    if cmd == "/start":
+        msg = (
+            "🤖 <b>Antigravity Deriv Sniper — Mode Cloud 24h/24</b>\n\n"
+            "Système actif sur <b>14 indices Deriv</b> (<code>SMC V2.1 + Ichimoku 5m/1h</code>, mémoire 50h).\n\n"
+            "📌 <b>Commandes rapides :</b>\n"
+            "• /scan — Scanner les 14 indices en direct\n"
+            "• /top — Setups A+, B+ et Pullbacks pré-ciblés\n"
+            "• /chart R_50 — Fiche & lien direct TradingView\n"
+            "• /stats — État du compte ($10 / 1R=$2)\n"
+            "• /open /close — Journaliser tes trades MT5\n"
+            "• /help — Guide École de Trading & liste des 14 codes"
+        )
+        markup = {"inline_keyboard": [[{"text": "🌐 Ouvrir Dashboard Live", "url": app_url}]]}
+        return msg, markup
+
+    if cmd == "/scan":
+        payload = await run_once_async(watchlist, persist=False)
+        msg = _format_radar_summary(payload)
+        markup = {"inline_keyboard": [[{"text": "🌐 Voir Tableau Complet Live", "url": app_url}]]}
+        return msg, markup
+
+    if cmd == "/top":
+        payload = await run_once_async(watchlist, persist=False)
+        interesting = [r for r in payload["results"] if r["status"] != "NO-TRADE"][:6]
+        if not interesting:
+            return "😴 Aucun indice en tendance claire (tous <code>NO-TRADE</code> pour l'instant).", None
+        lines = [f"🎯 <b>TOP OPPORTUNITÉS ({html.escape(payload['scan_utc'])})</b>", ""]
+        buttons = []
+        for r in interesting:
+            note = html.escape(str(r.get("pre_stage_watch") or r.get("note") or ""))
+            lines.append(
+                f"• <b>{r['status']}</b> <code>{html.escape(r['deriv_code'])}</code> ({r['score']}) | Fermé <code>{r['closed_price']}</code> | ADX {r.get('adx')} | RSI1h {fmt_num(r.get('rsi_1h'), 0)} | R:R {fmt_num(r.get('rr_struct'), 1)}\n  ↳ <i>{note}</i>"
+            )
+            if len(buttons) < 3:
+                buttons.append([{"text": f"📈 TradingView : {r['deriv_code']}", "url": tv_chart_url(r["symbol"])}])
+        return "\n".join(lines), {"inline_keyboard": buttons}
+
+    if cmd == "/chart":
+        if not args:
+            return "ℹ️ Utilisation : <code>/chart R_50</code> (exemples : <code>JD75</code>, <code>R_75</code>, <code>STEP_INDEX</code>, <code>1HZ10V</code>).", None
+        item = _resolve_watchlist_item(args[0], watchlist)
+        if not item:
+            return f"❌ Indice inconnu : <code>{html.escape(args[0])}</code>. Tape /help pour la liste des 14 codes.", None
+        payload = await run_once_async([item], persist=False)
+        r = payload["results"][0]
+        msg = (
+            f"📊 <b>{html.escape(r['name'])}</b> (<code>{html.escape(r['deriv_code'])}</code>)\n"
+            f"• <b>Statut :</b> <b>{r['status']}</b> ({r['score']}/100)\n"
+            f"• <b>Prix fermé ({r.get('closed_bar_utc', 'N/D')}) :</b> <code>{r.get('closed_price')}</code> (Live <code>{r.get('live_price')}</code>)\n"
+            f"• <b>Nuage Kumo :</b> {html.escape(str(r.get('kumo_state')))} | Tenkan <code>{r.get('tenkan')}</code> | Kijun <code>{r.get('kijun')}</code>\n"
+            f"• <b>ADX :</b> <code>{r.get('adx')}</code> | <b>RSI 1h :</b> <code>{r.get('rsi_1h')}</code> | <b>R:R :</b> <code>{r.get('rr_struct')}</code>\n"
+            f"• <b>SL est. :</b> <code>{r.get('sl_est')}</code> | <b>TP1 :</b> <code>{r.get('tp1_est')}</code> | <b>TP2 :</b> <code>{r.get('tp2_est')}</code>\n"
+            f"• <b>Diagnostic :</b> <i>{html.escape(str(r.get('note', '')))}</i>"
+        )
+        markup = {"inline_keyboard": [[{"text": f"📈 Ouvrir {r['deriv_code']} sur TradingView", "url": tv_chart_url(r["symbol"])}]]}
+        return msg, markup
+
+    if cmd == "/stats":
+        stats = await store.get_stats()
+        return _format_stats_message(stats), None
+
+    if cmd == "/open":
+        if len(args) < 4:
+            return (
+                "ℹ️ <b>Enregistrer un trade MT5 :</b>\n"
+                "<code>/open &lt;CODE&gt; &lt;LONG|SHORT&gt; &lt;ENTRY&gt; &lt;SL&gt; [TP1] [TP2] [LOT]</code>\n"
+                "Exemple : <code>/open R_50 LONG 79.07 78.30 80.61 81.00 0.01</code>"
+            ), None
+        item = _resolve_watchlist_item(args[0], watchlist)
+        symbol = item["symbol"] if item else args[0].upper()
+        try:
+            direction = args[1]
+            entry = float(args[2])
+            sl = float(args[3])
+            tp1 = float(args[4]) if len(args) > 4 else None
+            tp2 = float(args[5]) if len(args) > 5 else None
+            lot = float(args[6]) if len(args) > 6 else None
+            row, stats = await store.open_trade(symbol, direction, entry, sl, tp1=tp1, tp2=tp2, lot=lot)
+            return (
+                f"✅ <b>Trade enregistré : <code>{row['trade_id']}</code></b>\n"
+                f"• {html.escape(row['symbol'])} <b>{row['direction']}</b> @ <code>{row['entry_price']}</code>\n"
+                f"• SL <code>{row['sl_price']}</code> | TP1 <code>{row['tp1_price']}</code> | TP2 <code>{row['tp2_price']}</code> (R:R <code>{row['planned_rr']}</code>)\n"
+                f"• Risque : <code>${row['risk_usd']}</code> | Balles restantes : <code>{stats['bullets_left']}</code>"
+            ), None
+        except Exception as exc:
+            return f"❌ Erreur <code>/open</code> : {html.escape(str(exc))}", None
+
+    if cmd == "/close":
+        if len(args) < 2:
+            return (
+                "ℹ️ <b>Clôturer un trade MT5 :</b>\n"
+                "<code>/close &lt;ID|LAST&gt; &lt;EXIT&gt; [GRADE] [YES|NO]</code>\n"
+                "Exemple : <code>/close LAST 80.61 A+ YES</code>"
+            ), None
+        try:
+            exit_p = float(args[1])
+            grade = args[2] if len(args) > 2 else "N/D"
+            rule_f = args[3] if len(args) > 3 else "YES"
+            row, stats = await store.close_trade(args[0], exit_p, grade=grade, rule_followed=rule_f)
+            return (
+                f"🏁 <b>Trade clôturé : <code>{row['trade_id']}</code> ({row['status']})</b>\n"
+                f"• Résultat : <code>{row['realized_r']}R</code> (<code>${row['pnl_usd']}</code>)\n"
+                f"• Nouvelle Equity : <code>${stats['equity_usd']:.2f}</code> | Balles $2 : <code>{stats['bullets_left']}</code> | Garde-fou : <b>{stats['guardrail_status']}</b>"
+            ), None
+        except Exception as exc:
+            return f"❌ Erreur <code>/close</code> : {html.escape(str(exc))}", None
+
+    # Default /help
+    codes = ", ".join(f"<code>{html.escape(i['deriv_code'])}</code>" for i in watchlist)
+    help_msg = (
+        "🎓 <b>Guide École de Trading &amp; Commandes</b>\n\n"
+        "• <b>ABOVE / BELOW KUMO</b> : hors du brouillard Ichimoku (seul endroit autorisé)\n"
+        "• <b>ADX ≥ 23</b> : moteur assez puissant pour éviter le range plat\n"
+        "• <b>RSI 1h [25..68]</b> : pas en surchauffe sur le 1h\n"
+        "• <b>R:R ≥ 2.0</b> : minimum +$4.00 visés pour $2.00 risqués\n"
+        "• <b>Anti-Poursuite ≤ 0.40 ATR</b> : on ne chasse jamais une fusée déjà partie\n\n"
+        f"📋 <b>14 Codes Deriv vérifiés :</b>\n{codes}"
+    )
+    return help_msg, {"inline_keyboard": [[{"text": "🌐 Ouvrir Dashboard Live", "url": app_url}]]}
+
+
+@app.post("/api/telegram")
+async def api_telegram(
+    request: Request,
+    x_telegram_bot_api_secret_token: str | None = Header(default=None),
+) -> JSONResponse:
+    expected_secret = _env("TELEGRAM_WEBHOOK_SECRET")
+    if expected_secret:
+        if not x_telegram_bot_api_secret_token or not secrets.compare_digest(
+            x_telegram_bot_api_secret_token, expected_secret
+        ):
+            raise HTTPException(status_code=403, detail="Forbidden webhook secret")
+
+    update = await request.json()
+    message = update.get("message") or update.get("edited_message")
+    if not message or not message.get("text"):
+        return JSONResponse({"ok": True, "ignored": "no_text"})
+
+    chat_id = str(message.get("chat", {}).get("id", ""))
+    allowed_chat = _env("TELEGRAM_CHAT_ID")
+    if allowed_chat and chat_id != allowed_chat:
+        return JSONResponse({"ok": True, "ignored": "unauthorized_chat"})
+
+    reply_text, markup = await _handle_telegram_command(chat_id, message["text"], _base_app_url(request))
+    await send_telegram_message(chat_id, reply_text, reply_markup=markup)
+    return JSONResponse({"ok": True})
+
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard_page() -> HTMLResponse:
+    html_doc = """<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Antigravity Deriv Sniper — Live Cloud</title>
+  <style>
+    :root { --bg:#070b12; --card:#101724; --border:#1f2a3c; --text:#e6edf7; --muted:#8fa3bf; --green:#00e676; --cyan:#00b0ff; --amber:#ffb300; --red:#ff5252; }
+    * { box-sizing:border-box; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--text); padding:16px; }
+    .wrap { max-width:1100px; margin:0 auto; }
+    .top { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:16px; }
+    h1 { font-size:20px; margin:0; letter-spacing:.3px; }
+    .sub { color:var(--muted); font-size:13px; margin-top:4px; }
+    button { background:linear-gradient(135deg,#00c853,#00b0ff); color:#041019; border:0; border-radius:10px; padding:10px 16px; font-weight:700; cursor:pointer; }
+    button:disabled { opacity:.6; cursor:wait; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin-bottom:16px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px 14px; }
+    .k { color:var(--muted); font-size:12px; }
+    .v { font-size:20px; font-weight:700; margin-top:4px; }
+    .tbl-wrap { background:var(--card); border:1px solid var(--border); border-radius:12px; overflow-x:auto; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { padding:10px 12px; text-align:left; border-bottom:1px solid var(--border); }
+    th { color:var(--muted); font-weight:600; font-size:12px; }
+    .badge { display:inline-block; padding:3px 8px; border-radius:6px; font-weight:700; font-size:11px; }
+    .ap { background:rgba(0,230,118,.18); color:var(--green); }
+    .bp { background:rgba(0,176,255,.18); color:var(--cyan); }
+    .pb { background:rgba(255,179,0,.18); color:var(--amber); }
+    .wt { background:rgba(143,163,191,.15); color:var(--text); }
+    .nt { background:rgba(143,163,191,.08); color:var(--muted); }
+    a.tv { color:var(--cyan); text-decoration:none; font-weight:600; white-space:nowrap; }
+    .note { color:var(--muted); font-size:12px; max-width:320px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div>
+      <h1>🎯 Antigravity Deriv Sniper — Radar Cloud 24h/24</h1>
+      <div class="sub" id="meta">Chargement du scan live TradingView WebSocket...</div>
+    </div>
+    <button id="refreshBtn" onclick="loadLive()">🔄 Scanner maintenant</button>
+  </div>
+  <div class="grid">
+    <div class="card"><div class="k">Equity Prop-Firm</div><div class="v" id="equity">--</div></div>
+    <div class="card"><div class="k">Balles $2 (1R)</div><div class="v" id="bullets">--</div></div>
+    <div class="card"><div class="k">Garde-Fou</div><div class="v" id="guard">--</div></div>
+    <div class="card"><div class="k">Signaux A+ / B+</div><div class="v" id="signals">--</div></div>
+    <div class="card"><div class="k">Pullbacks Pré-Ciblés</div><div class="v" id="pullbacks">--</div></div>
+  </div>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th>Statut</th><th>Indice</th><th>Prix Fermé</th><th>Nuage</th><th>ADX</th><th>RSI 1h</th><th>R:R</th><th>SL / TP1</th><th>Note / Zone</th><th>Graphique</th></tr>
+      </thead>
+      <tbody id="rows"><tr><td colspan="10">Connexion WebSocket...</td></tr></tbody>
+    </table>
+  </div>
+</div>
+<script>
+function badgeClass(st) {
+  if (st.startsWith('A+')) return 'badge ap';
+  if (st.startsWith('B+')) return 'badge bp';
+  if (st === 'PULLBACK') return 'badge pb';
+  if (st === 'WATCH') return 'badge wt';
+  return 'badge nt';
+}
+async function loadLive() {
+  const btn = document.getElementById('refreshBtn');
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/live');
+    const data = await res.json();
+    const s = data.scan;
+    const j = data.journal;
+    document.getElementById('meta').textContent = `${s.scan_utc} • ${s.symbols_fetched}/14 indices en ${s.elapsed_s}s (0 Mo RAM PC)`;
+    document.getElementById('equity').textContent = `$${j.equity_usd.toFixed(2)} (${j.cum_r >= 0 ? '+' : ''}${j.cum_r.toFixed(2)}R)`;
+    document.getElementById('bullets').textContent = `${j.bullets_left}`;
+    document.getElementById('guard').textContent = j.guardrail_status;
+    document.getElementById('signals').textContent = `${s.a_plus_count} A+ / ${s.b_plus_count} B+`;
+    document.getElementById('pullbacks').textContent = `${s.pullback_count}`;
+    const tb = document.getElementById('rows');
+    tb.innerHTML = '';
+    for (const r of s.results) {
+      const tr = document.createElement('tr');
+      const sltp = r.sl_est ? `${r.sl_est} → ${r.tp1_est}` : 'N/D';
+      const note = r.pre_stage_watch || r.note || '';
+      tr.innerHTML = `
+        <td><span class="${badgeClass(r.status)}">${r.status} (${r.score})</span></td>
+        <td><b>${r.name}</b><br><small style="color:#8fa3bf">${r.deriv_code}</small></td>
+        <td>${r.closed_price ?? 'N/D'}</td>
+        <td>${r.kumo_state ?? 'N/D'}</td>
+        <td>${r.adx != null ? r.adx.toFixed(1) : 'N/D'}</td>
+        <td>${r.rsi_1h != null ? Math.round(r.rsi_1h) : 'N/D'}</td>
+        <td>${r.rr_struct != null ? r.rr_struct.toFixed(1) : 'N/D'}</td>
+        <td><small>${sltp}</small></td>
+        <td class="note">${note}</td>
+        <td><a class="tv" href="${r.tv_url}" target="_blank" rel="noopener">📈 Ouvrir</a></td>`;
+      tb.appendChild(tr);
+    }
+  } catch (err) {
+    document.getElementById('meta').textContent = 'Erreur de chargement : ' + err;
+  } finally {
+    btn.disabled = false;
+  }
+}
+loadLive();
+</script>
+</body>
+</html>"""
+    return HTMLResponse(html_doc)
