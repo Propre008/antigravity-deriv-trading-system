@@ -19,9 +19,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import sys
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -973,6 +976,30 @@ def _append_watcher_log(line: str) -> None:
         fh.write(line + "\n")
 
 
+def notify_antigravity_telegram(
+    symbol: str,
+    verdict: str = "DETECTE",
+    comment: str = "",
+    base_url: str = "https://antigravity-deriv-sniper.vercel.app",
+    cron_key: str | None = None,
+) -> bool:
+    """Send an Antigravity Chat Agent notification + PNG chart to Telegram via the Cloud bridge."""
+    secret_file = ROOT_DIR / "data" / ".cron_secret"
+    file_key = secret_file.read_text(encoding="utf-8").strip() if secret_file.exists() else ""
+    key = (cron_key or os.environ.get("CRON_SECRET") or file_key).strip()
+    if not key:
+        return False
+    qs = urllib.parse.urlencode({"symbol": symbol, "verdict": verdict, "comment": comment, "key": key})
+    url = f"{base_url.rstrip('/')}/api/antigravity-signal?{qs}"
+    try:
+        req = urllib.request.Request(url, method="POST")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return bool(data.get("ok"))
+    except Exception:
+        return False
+
+
 def run_watch(watchlist: list[dict[str, Any]], max_cycles: int) -> int:
     """Silently scan every 5m close (`0%` LLM quota) and exit 0 on fresh, non-extended A+ or B+ hit."""
     already_alerted: set[tuple[str, str]] = set()
@@ -1016,11 +1043,22 @@ def run_watch(watchlist: list[dict[str, Any]], max_cycles: int) -> int:
                 for h in fresh_hits:
                     ext_txt = f"{h['extension_atr']:+.2f}ATR" if h.get("extension_atr") is not None else "N/D"
                     warn_txt = " | ETIRE>0.4ATR(EXPIRÉ/REPLI)" if h.get("is_extended") else ""
+                    if h.get("risk_ok_2usd") is not False:
+                        tg_ok = notify_antigravity_telegram(
+                            h["deriv_code"],
+                            verdict="DETECTE",
+                            comment=(
+                                f"Sentinelle Antigravity (Chat) a détecté {h['status']} ({h['trigger_kind']}) — "
+                                f"ouverture de TradingView en cours pour confirmation visuelle des tracés."
+                            ),
+                        )
+                    else:
+                        tg_ok = False
                     print(
                         f"SETUP_PRET | {h['symbol']} ({h['name']}) | {h['status']} | "
                         f"Entry={h['entry_est']} Live={h.get('live_price', 'N/D')} ({ext_txt}) "
                         f"SL={h['sl_est']} TP1={h['tp1_est']} TP2={h['tp2_est']} "
-                        f"R:R={h['rr_struct']} | {h['trigger_kind']}{warn_txt}"
+                        f"R:R={h['rr_struct']} | {h['trigger_kind']}{warn_txt} | TG_NOTIFIED={tg_ok}"
                     )
                 sys.stdout.flush()
                 return 0
