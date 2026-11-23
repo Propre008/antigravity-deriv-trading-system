@@ -137,6 +137,11 @@ class TestCloudApi(unittest.TestCase):
             self.assertEqual(r_close.status_code, 200)
             self.assertIn("WIN", mocked_send.await_args.args[1])
 
+    def test_tv_chart_url_defaults_to_public_5m_chart(self) -> None:
+        url = cloud_main.tv_chart_url("DERIV:VOLATILITY_25_INDEX")
+        self.assertEqual(url, "https://www.tradingview.com/chart/?symbol=DERIV%3AVOLATILITY_25_INDEX&interval=5")
+        self.assertNotIn("mxReXvBq", url)
+
     def test_chart_renderer_png_dimensions_and_nd_fallback(self) -> None:
         empty_png = render_chart_png({"analysis": {"name": "Test", "deriv_code": "TST", "status": "NO-TRADE", "score": 0}, "bars": []})
         self.assertTrue(empty_png.startswith(b"\x89PNG\r\n\x1a\n"))

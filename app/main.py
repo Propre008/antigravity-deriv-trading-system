@@ -45,8 +45,9 @@ def _env(name: str, default: str = "") -> str:
 
 
 def tv_chart_url(symbol: str) -> str:
-    chart_id = _env("TRADINGVIEW_CHART_ID", "mxReXvBq")
-    return f"https://www.tradingview.com/chart/{chart_id}/?symbol={quote(symbol, safe='')}"
+    chart_id = _env("TRADINGVIEW_CHART_ID", "").strip("/")
+    base = f"https://www.tradingview.com/chart/{chart_id}/" if chart_id else "https://www.tradingview.com/chart/"
+    return f"{base}?symbol={quote(symbol, safe='')}&interval=5"
 
 
 def _base_app_url(request: Request | None = None) -> str:
