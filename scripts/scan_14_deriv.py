@@ -228,13 +228,13 @@ async def _fetch_socket_batch(
 
 
 async def fetch_all_market_data(items: list[dict[str, Any]]) -> dict[tuple[str, str], list[dict[str, float]]]:
-    """Fetch 5m (600 bars ~50h) and 60m (60 bars) for all symbols with automatic retry."""
+    """Fetch 5m (600 bars ~50h) and 60m (250 bars ~10d) for all symbols with automatic retry."""
     specs = []
     for item in items:
         specs.append((item["symbol"], "5", 600))
-        specs.append((item["symbol"], "60", 60))
+        specs.append((item["symbol"], "60", 250))
 
-    combined = await _fetch_socket_batch(specs, timeout_s=12.0)
+    combined = await _fetch_socket_batch(specs, timeout_s=15.0)
     missing = [s for s in specs if (s[0], s[1]) not in combined]
     if missing:
         combined.update(await _fetch_socket_batch(missing, timeout_s=10.0))
@@ -458,6 +458,74 @@ def detect_smc_zones_180(
     }
 
 
+def detect_htf_obstacles_1h(
+    bars_60m: list[dict[str, float]],
+    lookback: int = 240,
+    min_fvg_atr: float = 0.25,
+) -> dict[str, list[dict[str, Any]]]:
+    """Detect unmitigated 1h institutional FVGs (>=0.25*ATR1h) and strict 1h OBs (~10d HTF walls)."""
+    n = len(bars_60m)
+    if n < 5:
+        return {"bull_fvgs": [], "bear_fvgs": [], "bull_obs": [], "bear_obs": []}
+
+    dmi_1h = compute_dmi_and_atr15(bars_60m, dmi_period=14, atr_period=15)
+    atr_series = dmi_1h["atr15_series"]
+    fallback_atr = dmi_1h["atr15"]
+    start = max(2, n - lookback)
+
+    bull_fvgs: list[dict[str, Any]] = []
+    bear_fvgs: list[dict[str, Any]] = []
+    bull_obs: list[dict[str, Any]] = []
+    bear_obs: list[dict[str, Any]] = []
+
+    for i in range(start, n):
+        b0, b1, b2 = bars_60m[i - 2], bars_60m[i - 1], bars_60m[i]
+        subsequent = bars_60m[i + 1 :]
+        atr_i = atr_series[i] if atr_series[i] is not None else fallback_atr
+        min_gap = (min_fvg_atr * atr_i) if (atr_i is not None and atr_i > 0) else 0.0
+
+        if b2["low"] > b0["high"] and b1["close"] > b1["open"]:
+            bottom, top = b0["high"], b2["low"]
+            if (top - bottom) >= min_gap and not any(s["low"] <= bottom for s in subsequent):
+                bull_fvgs.append({"bottom": bottom, "top": top, "idx": i, "kind": "1h FVG"})
+
+        if b2["high"] < b0["low"] and b1["close"] < b1["open"]:
+            bottom, top = b2["high"], b0["low"]
+            if (top - bottom) >= min_gap and not any(s["high"] >= top for s in subsequent):
+                bear_fvgs.append({"bottom": bottom, "top": top, "idx": i, "kind": "1h FVG"})
+
+        if i < 5 or atr_i is None or atr_i <= 0:
+            continue
+        body_i = abs(bars_60m[i]["close"] - bars_60m[i]["open"])
+        if body_i <= 1.5 * atr_i:
+            continue
+
+        prev_5_high = max(b["high"] for b in bars_60m[i - 5 : i])
+        prev_5_low = min(b["low"] for b in bars_60m[i - 5 : i])
+
+        if bars_60m[i]["close"] > bars_60m[i]["open"] and bars_60m[i]["close"] > prev_5_high:
+            for m in range(i - 1, max(i - 6, 0), -1):
+                if bars_60m[m]["close"] < bars_60m[m]["open"]:
+                    bottom, top = bars_60m[m]["low"], bars_60m[m]["high"]
+                    if not any(s["close"] < bottom for s in subsequent):
+                        bull_obs.append({"bottom": bottom, "top": top, "idx": m, "kind": "1h OB"})
+                    break
+        elif bars_60m[i]["close"] < bars_60m[i]["open"] and bars_60m[i]["close"] < prev_5_low:
+            for m in range(i - 1, max(i - 6, 0), -1):
+                if bars_60m[m]["close"] > bars_60m[m]["open"]:
+                    bottom, top = bars_60m[m]["low"], bars_60m[m]["high"]
+                    if not any(s["close"] > top for s in subsequent):
+                        bear_obs.append({"bottom": bottom, "top": top, "idx": m, "kind": "1h OB"})
+                    break
+
+    return {
+        "bull_fvgs": bull_fvgs,
+        "bear_fvgs": bear_fvgs,
+        "bull_obs": bull_obs,
+        "bear_obs": bear_obs,
+    }
+
+
 def _evaluate_direction(
     direction: str,
     closed_bar: dict[str, float],
@@ -465,6 +533,7 @@ def _evaluate_direction(
     dmi: dict[str, Any],
     rsi_1h: float | None,
     smc: dict[str, Any],
+    smc_1h: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate closed-candle confirmation, A+/B+ tier, and structural obstacle R:R."""
     is_buy = direction == "BUY"
@@ -487,6 +556,7 @@ def _evaluate_direction(
             "tp1_est": None,
             "tp2_est": None,
             "obstacle": None,
+            "htf_obstacle": None,
             "rr_struct": None,
         }
 
@@ -563,17 +633,25 @@ def _evaluate_direction(
         or (smc["nearest_bear_fvg"] is not None and not is_buy and 0 <= smc["nearest_bear_fvg"]["bottom"] - c <= 1.5 * atr)
     )
 
-    # Structural SL (Param #12 Buffer SL = 1.0 * ATR15) & 550-bar obstacle R:R
+    # Structural SL (Param #12 Buffer SL = 1.0 * ATR15) & 550-bar 5m + 240-bar 1h HTF obstacle R:R
+    htf_bear = (smc_1h.get("bear_fvgs", []) + smc_1h.get("bear_obs", [])) if smc_1h else []
+    htf_bull = (smc_1h.get("bull_fvgs", []) + smc_1h.get("bull_obs", [])) if smc_1h else []
+    nearest_htf: dict[str, Any] | None = None
     if is_buy:
         base_sl = min(tapped_zone["bottom"], l) if tapped_zone is not None else l
         sl_est = base_sl - 1.0 * atr
         risk = max(c - sl_est, 1.0 * atr)
-        raw_obstacles = [max(z["bottom"], c) for z in smc["bear_fvgs"] if z["top"] > c] + [
-            max(z["bottom"], c) for z in smc["bear_obs"] if z["top"] > c
-        ]
+        obstacle_candidates: list[tuple[float, dict[str, Any] | None]] = (
+            [(max(z["bottom"], c), None) for z in smc["bear_fvgs"] if z["top"] > c]
+            + [(max(z["bottom"], c), None) for z in smc["bear_obs"] if z["top"] > c]
+            + [(max(z["bottom"], c), z) for z in htf_bear if z["top"] > c]
+        )
         if not clean_bos_20 and smc["swing_high_20"] > c + 0.05 * atr:
-            raw_obstacles.append(smc["swing_high_20"])
-        nearest_raw = min(raw_obstacles) if raw_obstacles else None
+            obstacle_candidates.append((smc["swing_high_20"], None))
+        if obstacle_candidates:
+            nearest_raw, nearest_htf = min(obstacle_candidates, key=lambda x: (x[0], 0 if x[1] is not None else 1))
+        else:
+            nearest_raw = None
         obstacle = nearest_raw if nearest_raw is not None else (c + 2.5 * risk)
         room = max(obstacle - c, 0.0)
         room_unclamped = (nearest_raw - c) if nearest_raw is not None else float("inf")
@@ -581,12 +659,17 @@ def _evaluate_direction(
         base_sl = max(tapped_zone["top"], h) if tapped_zone is not None else h
         sl_est = base_sl + 1.0 * atr
         risk = max(sl_est - c, 1.0 * atr)
-        raw_obstacles = [min(z["top"], c) for z in smc["bull_fvgs"] if z["bottom"] < c] + [
-            min(z["top"], c) for z in smc["bull_obs"] if z["bottom"] < c
-        ]
+        obstacle_candidates = (
+            [(min(z["top"], c), None) for z in smc["bull_fvgs"] if z["bottom"] < c]
+            + [(min(z["top"], c), None) for z in smc["bull_obs"] if z["bottom"] < c]
+            + [(min(z["top"], c), z) for z in htf_bull if z["bottom"] < c]
+        )
         if not clean_bos_20 and smc["swing_low_20"] < c - 0.05 * atr:
-            raw_obstacles.append(smc["swing_low_20"])
-        nearest_raw = max(raw_obstacles) if raw_obstacles else None
+            obstacle_candidates.append((smc["swing_low_20"], None))
+        if obstacle_candidates:
+            nearest_raw, nearest_htf = max(obstacle_candidates, key=lambda x: (x[0], 1 if x[1] is not None else 0))
+        else:
+            nearest_raw = None
         obstacle = nearest_raw if nearest_raw is not None else (c - 2.5 * risk)
         room = max(c - obstacle, 0.0)
         room_unclamped = (c - nearest_raw) if nearest_raw is not None else float("inf")
@@ -669,6 +752,7 @@ def _evaluate_direction(
         "tp4_est": tp4_est,
         "runner_clear": runner_clear,
         "obstacle": obstacle,
+        "htf_obstacle": nearest_htf,
         "rr_struct": rr_struct,
     }
 
@@ -720,9 +804,10 @@ def _analyze_with_context(
     if rsi_1h is None:
         rsi_1h = compute_rsi([b["close"] for b in bars_60m], period=9)
     smc = detect_smc_zones_180(closed_5m, dmi["atr15_series"], lookback=550)
+    smc_1h = detect_htf_obstacles_1h(closed_60m, lookback=240, min_fvg_atr=0.25)
 
-    buy_eval = _evaluate_direction("BUY", closed_bar, ichi, dmi, rsi_1h, smc)
-    sell_eval = _evaluate_direction("SELL", closed_bar, ichi, dmi, rsi_1h, smc)
+    buy_eval = _evaluate_direction("BUY", closed_bar, ichi, dmi, rsi_1h, smc, smc_1h=smc_1h)
+    sell_eval = _evaluate_direction("SELL", closed_bar, ichi, dmi, rsi_1h, smc, smc_1h=smc_1h)
 
     rank_order = {"A+_BUY": 5, "A+_SELL": 5, "B+_BUY": 4, "B+_SELL": 4, "PULLBACK": 3, "WATCH": 2, "NO-TRADE": 1}
     best = max(
@@ -787,12 +872,28 @@ def _analyze_with_context(
         elif not (25.0 <= rsi_1h <= 68.0):
             reasons.append(f"RSI 1h={rsi_1h:.0f}")
         if best["has_confirm_trigger"] and best["rr_struct"] is not None and best["rr_struct"] < 2.0:
-            reasons.append(f"Obstacle {_fmt_num(best['obstacle'], prec)} (R:R {best['rr_struct']:.1f}<2)")
+            hz = best.get("htf_obstacle")
+            if hz is not None:
+                reasons.append(
+                    f"Obstacle {hz['kind']} {_fmt_num(hz['bottom'], prec)}-{_fmt_num(hz['top'], prec)} (R:R {best['rr_struct']:.1f}<2)"
+                )
+            else:
+                reasons.append(f"Obstacle {_fmt_num(best['obstacle'], prec)} (R:R {best['rr_struct']:.1f}<2)")
         elif not best["has_confirm_trigger"] and not reasons:
             reasons.append("Attente bougie fermée")
         note = ", ".join(reasons)
 
     closed_ts = datetime.fromtimestamp(closed_bar["ts"], tz=timezone.utc).strftime("%H:%M UTC")
+    hz_out = best.get("htf_obstacle")
+    htf_obstacle_summary = (
+        {
+            "kind": hz_out["kind"],
+            "bottom": round(hz_out["bottom"], prec),
+            "top": round(hz_out["top"], prec),
+        }
+        if hz_out is not None
+        else None
+    )
     analysis = {
         "rank": meta.get("rank"),
         "name": meta["name"],
@@ -814,6 +915,7 @@ def _analyze_with_context(
         "ceiling_20": round(smc["swing_high_20"], prec),
         "floor_20": round(smc["swing_low_20"], prec),
         "obstacle": round(best["obstacle"], prec) if best["obstacle"] is not None else None,
+        "htf_obstacle": htf_obstacle_summary,
         "entry_est": round(entry_est, prec) if entry_est is not None else None,
         "sl_est": round(best["sl_est"], prec) if best["sl_est"] is not None else None,
         "tp1_est": round(best["tp1_est"], prec) if best["tp1_est"] is not None else None,
@@ -939,7 +1041,7 @@ async def run_once_async(
     watches = [r for r in results if r["status"] == "WATCH"]
 
     payload: dict[str, Any] = {
-        "scanner_version": "v2.4",
+        "scanner_version": "v2.7",
         "scan_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "elapsed_s": elapsed,
         "symbols_fetched": sum(1 for item in watchlist if (item["symbol"], "5") in raw_data),

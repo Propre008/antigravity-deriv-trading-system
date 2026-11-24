@@ -24,7 +24,7 @@ from scripts.scan_14_deriv import (
     run_once_async,
 )
 
-app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.6.0")
+app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.7.0")
 store = CloudStateStore()
 
 SYMBOL_ALIASES = {
@@ -277,7 +277,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "service": "antigravity-deriv-sniper",
-        "version": "v2.6-cloud",
+        "version": "v2.7-cloud",
         "blob_configured": store.has_blob,
     }
 
@@ -356,8 +356,7 @@ async def api_antigravity_signal(
         else ""
     )
     runner_line = _format_runner_line(r)
-    comment_line = f"\n💬 <b>Note Antigravity :</b> <i>{html.escape(comment)}</i>\n" if comment.strip() else "\n"
-    caption = (
+    base_caption = (
         f"🧠 <b>NOTIFICATION DIRECTE D'ANTIGRAVITY (DU CHAT)</b>\n"
         f"{v_header}\n\n"
         f"📌 <b>{html.escape(str(r['name']))}</b> (<code>{html.escape(str(r['deriv_code']))}</code>) | "
@@ -370,8 +369,25 @@ async def api_antigravity_signal(
         f"{lot_line}"
         f"⚙️ <b>Moteur :</b> {html.escape(str(r.get('kumo_state')))} | <code>ADX {r.get('adx')}</code> | "
         f"<code>RSI 1h {r.get('rsi_1h')}</code> | <code>R:R {r.get('rr_struct')}</code>"
-        f"{comment_line}"
-    )[:1024]
+    )
+    if comment.strip():
+        note_prefix = "\n💬 <b>Note Antigravity :</b> <i>"
+        note_suffix = "</i>\n"
+        max_escaped = max(0, 1024 - len(base_caption) - len(note_prefix) - len(note_suffix))
+        raw_c = comment.strip()
+        escaped_comment = html.escape(raw_c)
+        if len(escaped_comment) > max_escaped and max_escaped > 3:
+            lo, hi = 0, len(raw_c)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if len(html.escape(raw_c[:mid]) + "…") <= max_escaped:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            escaped_comment = html.escape(raw_c[:lo].rstrip()) + "…"
+        caption = f"{base_caption}{note_prefix}{escaped_comment}{note_suffix}" if max_escaped > 0 else base_caption[:1024]
+    else:
+        caption = f"{base_caption}\n"[:1024]
     markup = {
         "inline_keyboard": [[{"text": f"📈 Ouvrir {r['deriv_code']} sur TradingView", "url": tv_chart_url(r["symbol"])}]]
     }
@@ -390,7 +406,10 @@ async def api_antigravity_signal(
 
     sent_text = False
     if not sent_photo:
-        sent_text = await send_telegram_message(chat_id, caption, reply_markup=markup)
+        try:
+            sent_text = await send_telegram_message(chat_id, caption, reply_markup=markup)
+        except Exception:
+            sent_text = False
 
     return JSONResponse(
         {

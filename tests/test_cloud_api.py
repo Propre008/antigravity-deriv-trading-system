@@ -363,6 +363,105 @@ class TestCloudApi(unittest.TestCase):
         self.assertGreaterEqual(res["adx"], 32.0)
         self.assertTrue(res["runner_ok"])
 
+    def test_v27_htf_1h_fvg_blocks_blind_5m_breakout_and_ignores_micro_gaps(self) -> None:
+        from scripts.scan_14_deriv import _evaluate_direction, detect_htf_obstacles_1h
+
+        base_ts = int(time.time()) - 40 * 3600
+        # Build 30 1h bars with an unmitigated institutional BEAR FVG [52.67, 54.16] and a micro gap [55.00, 55.02]
+        bars_60m: list[dict[str, float]] = []
+        for i in range(18):
+            p = 55.5 - i * 0.02
+            bars_60m.append({"ts": float(base_ts + i * 3600), "open": p + 0.3, "high": p + 0.6, "low": p - 0.5, "close": p - 0.2, "volume": 100.0})
+        # Genuine 1h BEAR FVG: b0.low=54.16, b1 bearish displacement, b2.high=52.67 (gap=1.49 >> 0.25*ATR1h)
+        bars_60m.append({"ts": float(base_ts + 18 * 3600), "open": 54.8, "high": 55.0, "low": 54.16, "close": 54.3, "volume": 100.0})
+        bars_60m.append({"ts": float(base_ts + 19 * 3600), "open": 54.3, "high": 54.35, "low": 52.5, "close": 52.6, "volume": 100.0})
+        bars_60m.append({"ts": float(base_ts + 20 * 3600), "open": 52.6, "high": 52.67, "low": 51.4, "close": 51.6, "volume": 100.0})
+        # Subsequent bars stay below 52.67 (unmitigated)
+        for j in range(1, 10):
+            p = 51.2 + j * 0.14
+            bars_60m.append({"ts": float(base_ts + (20 + j) * 3600), "open": p - 0.1, "high": p + 0.12, "low": p - 0.2, "close": p, "volume": 100.0})
+
+        htf = detect_htf_obstacles_1h(bars_60m, lookback=240, min_fvg_atr=0.25)
+        self.assertTrue(any(abs(z["bottom"] - 52.67) < 1e-6 and abs(z["top"] - 54.16) < 1e-6 for z in htf["bear_fvgs"]))
+
+        # Verify a 5m BOS_20 BUY at 52.64 is blocked by this 1h BEAR FVG
+        ichi = {"state": "ABOVE_KUMO", "tenkan": 52.125, "kijun": 52.095, "tk_bull": True, "tk_bear": False}
+        smc_5m = {
+            "bull_fvgs": [],
+            "bear_fvgs": [],
+            "bull_obs": [],
+            "bear_obs": [],
+            "nearest_bull_fvg": None,
+            "nearest_bear_fvg": None,
+            "prior_high_20": 52.55,
+            "prior_low_20": 51.56,
+            "int_high_5": 52.50,
+            "int_low_5": 52.20,
+            "swing_high_20": 52.67,
+            "swing_low_20": 51.56,
+            "session_high_180": 52.67,
+            "session_low_180": 51.56,
+        }
+        breakout_bar = {"open": 52.33, "high": 52.67, "low": 52.33, "close": 52.64}
+        dmi = {"adx": 26.4, "atr15": 0.2726, "plus_di": 28.0, "minus_di": 12.0}
+
+        # Without 1h filter -> blind A+_BUY (R:R 2.5)
+        blind = _evaluate_direction("BUY", breakout_bar, ichi, dmi, 67.0, smc_5m, smc_1h=None)
+        self.assertEqual(blind["cycle_status"], "A+_BUY")
+        self.assertEqual(blind["rr_struct"], 2.5)
+
+        # With v2.7 1h HTF filter -> blocked (WATCH, R:R ~0.05 < 2.0, runner_clear=False)
+        guarded = _evaluate_direction("BUY", breakout_bar, ichi, dmi, 67.0, smc_5m, smc_1h=htf)
+        self.assertEqual(guarded["cycle_status"], "WATCH")
+        self.assertLess(guarded["rr_struct"], 0.2)
+        self.assertFalse(guarded["runner_clear"])
+        self.assertIsNotNone(guarded["htf_obstacle"])
+        self.assertEqual(guarded["htf_obstacle"]["kind"], "1h FVG")
+
+        # Once a subsequent 1h bar fully mitigates top=54.16, the 1h BEAR FVG disappears
+        mitigated_60m = list(bars_60m) + [
+            {"ts": float(base_ts + 30 * 3600), "open": 52.6, "high": 54.30, "low": 52.5, "close": 54.25, "volume": 100.0}
+        ]
+        htf_after = detect_htf_obstacles_1h(mitigated_60m, lookback=240, min_fvg_atr=0.25)
+        self.assertFalse(any(abs(z["bottom"] - 52.67) < 1e-6 and abs(z["top"] - 54.16) < 1e-6 for z in htf_after["bear_fvgs"]))
+
+        # Micro-dust gap (< 0.25 * ATR1h) must be ignored
+        micro_60m = list(bars_60m[:18]) + [
+            {"ts": float(base_ts + 18 * 3600), "open": 55.2, "high": 55.6, "low": 55.02, "close": 55.05, "volume": 100.0},
+            {"ts": float(base_ts + 19 * 3600), "open": 55.05, "high": 55.1, "low": 54.9, "close": 54.95, "volume": 100.0},
+            {"ts": float(base_ts + 20 * 3600), "open": 54.95, "high": 55.00, "low": 54.5, "close": 54.6, "volume": 100.0},
+        ]
+        htf_micro = detect_htf_obstacles_1h(micro_60m, lookback=240, min_fvg_atr=0.25)
+        self.assertFalse(any(abs(z["bottom"] - 55.00) < 1e-6 and abs(z["top"] - 55.02) < 1e-6 for z in htf_micro["bear_fvgs"]))
+
+    def test_antigravity_signal_long_comment_keeps_valid_html(self) -> None:
+        bars_5m = _sample_bars(120)
+        bars_60m = _sample_bars(40)
+        fake_raw = {
+            ("DERIV:VOLATILITY_50_INDEX", "5"): bars_5m,
+            ("DERIV:VOLATILITY_50_INDEX", "60"): bars_60m,
+        }
+        long_comment = ("Entrée -> TP1 <53.81> & Mur 1h FVG 52.67-54.16. " * 25).strip()
+        with (
+            patch.object(cloud_main, "fetch_all_market_data", new=AsyncMock(return_value=fake_raw)),
+            patch.object(cloud_main, "send_telegram_photo", new=AsyncMock(return_value=True)) as mocked_photo,
+        ):
+            r_ag = self.client.post(
+                "/api/antigravity-signal",
+                params={
+                    "symbol": "R_50",
+                    "verdict": "REJETE_VISUEL",
+                    "comment": long_comment,
+                    "key": "test-cron-secret",
+                },
+            )
+            self.assertEqual(r_ag.status_code, 200)
+            self.assertTrue(r_ag.json()["ok"])
+            caption = mocked_photo.await_args.kwargs["caption"]
+            self.assertLessEqual(len(caption), 1024)
+            self.assertEqual(caption.count("<i>"), caption.count("</i>"))
+            self.assertEqual(caption.count("<b>"), caption.count("</b>"))
+
 
 if __name__ == "__main__":
     unittest.main()
