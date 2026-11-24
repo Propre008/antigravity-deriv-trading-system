@@ -180,6 +180,7 @@ async def _fetch_socket_batch(
         origin="https://www.tradingview.com",
         user_agent_header="Mozilla/5.0",
         open_timeout=8,
+        max_size=16 * 1024 * 1024,
     ) as ws:
         await ws.recv()
         await ws.send(_tv_wrap({"m": "set_auth_token", "p": ["unauthorized_user_token"]}))
