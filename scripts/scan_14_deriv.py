@@ -225,11 +225,11 @@ def _tv_wrap(payload: dict[str, Any]) -> str:
 
 async def _fetch_socket_batch(
     requests_spec: list[tuple[str, str, int]],
-    timeout_s: float = 14.0,
+    timeout_s: float = 16.0,
 ) -> dict[tuple[str, str], list[dict[str, float]]]:
     """Fetch `(symbol, timeframe, count)` series over a single TradingView WebSocket with handshake retry."""
     results: dict[tuple[str, str], list[dict[str, float]]] = {}
-    for attempt in range(2):
+    for attempt in range(3):
         remaining_specs = [s for s in requests_spec if (s[0], s[1]) not in results]
         if not remaining_specs:
             break
@@ -240,7 +240,7 @@ async def _fetch_socket_batch(
                 TV_WS_URL,
                 origin="https://www.tradingview.com",
                 user_agent_header="Mozilla/5.0",
-                open_timeout=14,
+                open_timeout=20,
                 max_size=16 * 1024 * 1024,
             ) as ws:
                 await ws.recv()
@@ -286,9 +286,9 @@ async def _fetch_socket_batch(
                                 parsed.sort(key=lambda x: x["ts"])
                                 results[session_map[cs]] = parsed
         except (TimeoutError, asyncio.TimeoutError, OSError):
-            if attempt == 1 and not results:
+            if attempt == 2 and not results:
                 raise
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.8)
 
     return results
 
