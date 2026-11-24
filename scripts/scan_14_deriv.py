@@ -225,16 +225,15 @@ def _tv_wrap(payload: dict[str, Any]) -> str:
 
 async def _fetch_socket_batch(
     requests_spec: list[tuple[str, str, int]],
-    timeout_s: float = 16.0,
+    timeout_s: float = 18.0,
 ) -> dict[tuple[str, str], list[dict[str, float]]]:
-    """Fetch `(symbol, timeframe, count)` series over a single TradingView WebSocket with handshake retry."""
+    """Fetch `(symbol, timeframe, count)` series over a single TradingView WebSocket with full receive deadline."""
     results: dict[tuple[str, str], list[dict[str, float]]] = {}
     for attempt in range(3):
         remaining_specs = [s for s in requests_spec if (s[0], s[1]) not in results]
         if not remaining_specs:
             break
         session_map: dict[str, tuple[str, str]] = {}
-        deadline = time.monotonic() + timeout_s
         try:
             async with websockets.connect(
                 TV_WS_URL,
@@ -254,12 +253,13 @@ async def _fetch_socket_batch(
                     await ws.send(_tv_wrap({"m": "resolve_symbol", "p": [cs, "sds_sym_1", sym_arg]}))
                     await ws.send(_tv_wrap({"m": "create_series", "p": [cs, "sds_1", "s1", "sds_sym_1", tf, count, ""]}))
 
+                deadline = time.monotonic() + timeout_s
                 while len(results) < len(requests_spec):
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         break
                     try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=min(rem, 4.0))
+                        raw = await asyncio.wait_for(ws.recv(), timeout=rem)
                     except asyncio.TimeoutError:
                         break
 
@@ -285,7 +285,7 @@ async def _fetch_socket_batch(
                                 ]
                                 parsed.sort(key=lambda x: x["ts"])
                                 results[session_map[cs]] = parsed
-        except (TimeoutError, asyncio.TimeoutError, OSError):
+        except (TimeoutError, asyncio.TimeoutError, OSError, websockets.exceptions.WebSocketException):
             if attempt == 2 and not results:
                 raise
             await asyncio.sleep(0.8)
@@ -300,10 +300,10 @@ async def fetch_all_market_data(items: list[dict[str, Any]]) -> dict[tuple[str, 
         specs.append((item["symbol"], "5", 600))
         specs.append((item["symbol"], "60", 250))
 
-    combined = await _fetch_socket_batch(specs, timeout_s=16.0)
+    combined = await _fetch_socket_batch(specs, timeout_s=20.0)
     missing = [s for s in specs if (s[0], s[1]) not in combined]
     if missing:
-        combined.update(await _fetch_socket_batch(missing, timeout_s=12.0))
+        combined.update(await _fetch_socket_batch(missing, timeout_s=14.0))
     return combined
 
 
