@@ -1100,14 +1100,31 @@ def notify_antigravity_telegram(
     comment: str = "",
     base_url: str = "https://antigravity-deriv-sniper.vercel.app",
     cron_key: str | None = None,
+    hit: dict[str, Any] | None = None,
 ) -> bool:
-    """Send an Antigravity Chat Agent notification + PNG chart to Telegram via the Cloud bridge."""
+    """Send an Antigravity Chat Agent notification + PNG chart to Telegram via the Cloud bridge with locked MT5 levels."""
     secret_file = ROOT_DIR / "data" / ".cron_secret"
     file_key = secret_file.read_text(encoding="utf-8").strip() if secret_file.exists() else ""
     key = (cron_key or os.environ.get("CRON_SECRET") or file_key).strip()
     if not key:
         return False
-    qs = urllib.parse.urlencode({"symbol": symbol, "verdict": verdict, "comment": comment, "key": key})
+    params: dict[str, Any] = {"symbol": symbol, "verdict": verdict, "comment": comment, "key": key}
+    if hit:
+        if hit.get("status"):
+            params["tier"] = hit["status"]
+        for p_key, h_key in (
+            ("entry", "entry_est"),
+            ("sl", "sl_est"),
+            ("tp1", "tp1_est"),
+            ("tp2", "tp2_est"),
+            ("tp3", "tp3_est"),
+            ("tp4", "tp4_est"),
+        ):
+            if hit.get(h_key) is not None:
+                params[p_key] = hit[h_key]
+        if hit.get("runner_ok") is not None:
+            params["runner"] = 1 if hit["runner_ok"] else 0
+    qs = urllib.parse.urlencode(params)
     url = f"{base_url.rstrip('/')}/api/antigravity-signal?{qs}"
     try:
         req = urllib.request.Request(url, method="POST")
@@ -1165,10 +1182,8 @@ def run_watch(watchlist: list[dict[str, Any]], max_cycles: int) -> int:
                         tg_ok = notify_antigravity_telegram(
                             h["deriv_code"],
                             verdict="DETECTE",
-                            comment=(
-                                f"Sentinelle Antigravity (Chat) a détecté {h['status']} ({h['trigger_kind']}) — "
-                                f"ouverture de TradingView en cours pour confirmation visuelle des tracés."
-                            ),
+                            comment="Ouverture de TradingView (5m/1h/4h) en cours — verdict final envoyé dans ~60s.",
+                            hit=h,
                         )
                     else:
                         tg_ok = False

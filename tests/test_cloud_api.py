@@ -461,6 +461,36 @@ class TestCloudApi(unittest.TestCase):
             self.assertLessEqual(len(caption), 1024)
             self.assertEqual(caption.count("<i>"), caption.count("</i>"))
             self.assertEqual(caption.count("<b>"), caption.count("</b>"))
+            self.assertIn("SIGNAL ANNULÉ — NE PAS PRENDRE SUR MT5", caption)
+            self.assertNotIn("ORDRES MT5", caption)
+
+            r_lock = self.client.post(
+                "/api/antigravity-signal",
+                params={
+                    "symbol": "R_50",
+                    "verdict": "VALIDE_VISUEL",
+                    "tier": "A+_BUY",
+                    "entry": 79.32,
+                    "sl": 78.82,
+                    "tp1": 80.32,
+                    "tp2": 80.57,
+                    "tp3": 81.07,
+                    "tp4": 81.82,
+                    "runner": 1,
+                    "comment": "Triple ciel libre 5m/1h/4h.",
+                    "key": "test-cron-secret",
+                },
+            )
+            self.assertEqual(r_lock.status_code, 200)
+            self.assertEqual(r_lock.json()["status"], "A+_BUY")
+            lock_caption = mocked_photo.await_args.kwargs["caption"]
+            self.assertIn("2/2 — FEU VERT VISUEL ANTIGRAVITY", lock_caption)
+            self.assertIn("ORDRES MT5", lock_caption)
+            self.assertIn("Prix limite max", lock_caption)
+            self.assertIn("<code>79.32</code>", lock_caption)
+            self.assertIn("<code>78.82</code>", lock_caption)
+            self.assertIn("<code>80.32</code>", lock_caption)
+            self.assertIn("Zone Runner", lock_caption)
 
 
 if __name__ == "__main__":

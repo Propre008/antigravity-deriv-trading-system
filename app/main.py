@@ -24,7 +24,7 @@ from scripts.scan_14_deriv import (
     run_once_async,
 )
 
-app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.7.0")
+app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.8.0")
 store = CloudStateStore()
 
 SYMBOL_ALIASES = {
@@ -138,20 +138,43 @@ def _format_runner_line(row: dict[str, Any]) -> str:
     if not row.get("runner_ok") or row.get("tp3_est") is None or row.get("tp4_est") is None:
         return ""
     return (
-        f"🚀 <b>Zone Runner (Ciel ouvert, ADX {row.get('adx')}) :</b> "
-        f"TP3 (3.5R) = <code>{row.get('tp3_est')}</code> | "
-        f"TP4 (5.0R) = <code>{row.get('tp4_est')}</code> "
-        f"<i>(Trailing Tenkan/Kijun dès +2.0R)</i>\n"
+        f"🚀 <b>Zone Runner (Ciel ouvert, ADX {row.get('adx')}) :</b>\n"
+        f"• <b>TP3 (3.5R) :</b> <code>{row.get('tp3_est')}</code> | "
+        f"<b>TP4 (5.0R) :</b> <code>{row.get('tp4_est')}</code> "
+        f"<i>(SL à +2.0R dès TP1)</i>\n"
     )
 
 
+def _compute_max_entry_limit(row: dict[str, Any]) -> str | None:
+    """Compute the anti-chase limit price (Entry +/- 0.40 * ATR15) so the user knows the exact max price to click."""
+    entry = row.get("entry_est")
+    atr = row.get("atr15")
+    sl = row.get("sl_est")
+    prec = int(row.get("precision", 2) or 2)
+    if entry is None:
+        return None
+    entry_f = float(entry)
+    is_buy = "SELL" not in str(row.get("status", "")) and str(row.get("bias", "BUY")) != "SELL"
+    if atr is not None and float(atr) > 0:
+        delta = 0.40 * float(atr)
+    elif sl is not None:
+        delta = 0.20 * abs(entry_f - float(sl))
+    else:
+        return None
+    limit_p = entry_f + delta if is_buy else entry_f - delta
+    return f"{limit_p:.{prec}f}"
+
+
 def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    tier = html.escape(str(row.get("status", "")))
+    raw_status = str(row.get("status", "A+_BUY"))
+    tier = html.escape(raw_status)
+    is_buy = "SELL" not in raw_status and str(row.get("bias", "BUY")) != "SELL"
+    side_header = "🟢 <b>ACHAT (BUY)" if is_buy else "🔴 <b>VENTE (SELL)"
     name = html.escape(str(row.get("name", "")))
     code = html.escape(str(row.get("deriv_code", "")))
     bar_utc = html.escape(str(row.get("closed_bar_utc", "N/D")))
     ext = row.get("extension_atr")
-    ext_txt = f"{ext:+.2f} ATR" if ext is not None else "N/D"
+    ext_txt = f"{ext:+.2f} ATR" if ext is not None else "0.00 ATR"
     kumo = html.escape(str(row.get("kumo_state", "N/D")))
     trig = html.escape(str(row.get("trigger_kind", "N/D")))
 
@@ -160,14 +183,22 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     min_risk = row.get("min_lot_risk_usd")
     if lot_sugg is not None and est_risk is not None and min_risk is not None:
         lot_line = (
-            f"💰 <b>Lot conseillé ($2) :</b> <code>{lot_sugg}</code> "
-            f"(Risque ≈ <code>${est_risk:.2f}</code> | Lot min = <code>${min_risk:.2f}</code>)\n"
+            f"• 📦 <b>Lot conseillé ($2) :</b> <code>{lot_sugg}</code> "
+            f"<i>(Risque ≈ ${est_risk:.2f})</i>\n"
         )
     else:
         lot_line = ""
 
+    limit_txt = _compute_max_entry_limit(row)
+    limit_label = "ne pas acheter au-dessus" if is_buy else "ne pas vendre en-dessous"
+    limit_line = (
+        f"• 🚦 <b>Prix limite max :</b> <code>{limit_txt}</code> <i>({limit_label})</i>\n"
+        if limit_txt is not None
+        else ""
+    )
+
     ext_warn_line = (
-        f"⚠️ <b>Attention Délai Cron ({ext_txt}) :</b> prix déjà avancé &gt; 0.40 ATR, attends un léger repli vers <code>{row.get('entry_est')}</code>.\n\n"
+        f"⚠️ <b>Prix déjà avancé ({ext_txt}) :</b> attends un repli sous <code>{limit_txt or row.get('entry_est')}</code>.\n"
         if row.get("is_extended")
         else ""
     )
@@ -175,21 +206,21 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     runner_line = _format_runner_line(row)
 
     msg = (
-        f"🚨 <b>TICKET INSTANTANÉ — {tier} ({row.get('score', 0)}/100)</b>\n"
-        f"📌 <b>{name}</b> (<code>{code}</code>) | <code>5m</code> ({bar_utc})\n\n"
-        f"• <b>Entrée clôture :</b> <code>{row.get('entry_est')}</code> (Live : <code>{row.get('live_price')}</code>, {ext_txt})\n"
-        f"• <b>Stop Loss (SL) :</b> <code>{row.get('sl_est')}</code>\n"
-        f"• <b>TP1 (2.0R) :</b> <code>{row.get('tp1_est')}</code>\n"
-        f"• <b>TP2 (2.5R) :</b> <code>{row.get('tp2_est')}</code>\n"
-        f"{runner_line}\n"
-        f"{ext_warn_line}"
+        f"{side_header} — {name} (<code>{code}</code>)</b>\n"
+        f"🏆 <b>Signal : {tier} ({row.get('score', 0)}/100)</b> • <code>5m</code> ({bar_utc})\n\n"
+        f"📋 <b>ORDRES MT5 (1 tap sur un prix pour copier) :</b>\n"
         f"{lot_line}"
-        f"⚙️ <b>Moteur :</b> {kumo} | <code>ADX {row.get('adx')}</code> | <code>RSI 1h {row.get('rsi_1h')}</code> | <code>R:R {row.get('rr_struct')}</code>\n"
-        f"🎯 <b>Déclencheur :</b> {trig}\n\n"
-        f"🛡️ <i>Prop-Firm ($10 / 1R=$2) : vérifie visuellement le graphique avant de cliquer sur MT5.</i>"
+        f"• 🎯 <b>Entrée :</b> <code>{row.get('entry_est')}</code> <i>(Live : {row.get('live_price')}, {ext_txt})</i>\n"
+        f"{limit_line}"
+        f"• 🛑 <b>Stop Loss (SL) :</b> <code>{row.get('sl_est')}</code>\n"
+        f"• 💰 <b>TP1 (2.0R) :</b> <code>{row.get('tp1_est')}</code>\n"
+        f"• 🎯 <b>TP2 (2.5R) :</b> <code>{row.get('tp2_est')}</code>\n"
+        f"{runner_line}"
+        f"{ext_warn_line}\n"
+        f"⚙️ <i>{trig} • {kumo} • ADX {row.get('adx')} • RSI 1h {row.get('rsi_1h')} • R:R {row.get('rr_struct')}</i>"
     )
     markup = {
-        "inline_keyboard": [[{"text": f"📈 Vérifier {row.get('deriv_code')} sur TradingView", "url": tv_chart_url(row["symbol"])}]]
+        "inline_keyboard": [[{"text": f"📈 Ouvrir {row.get('deriv_code')} sur TradingView", "url": tv_chart_url(row["symbol"])}]]
     }
     return msg, markup
 
@@ -277,7 +308,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "service": "antigravity-deriv-sniper",
-        "version": "v2.7-cloud",
+        "version": "v2.8-cloud",
         "blob_configured": store.has_blob,
     }
 
@@ -320,10 +351,18 @@ async def api_antigravity_signal(
     symbol: str = Query(..., description="Code Deriv ou symbole TradingView"),
     verdict: str = Query(default="VALIDE_VISUEL", description="VALIDE_VISUEL | DETECTE | REJETE_VISUEL | INFO"),
     comment: str = Query(default="", description="Analyse de l'agent Antigravity depuis le chat"),
+    tier: str | None = Query(default=None, description="Statut verrouillé du signal (ex: A+_BUY)"),
+    entry: float | None = Query(default=None, description="Prix d'entrée verrouillé du signal"),
+    sl: float | None = Query(default=None, description="SL verrouillé du signal"),
+    tp1: float | None = Query(default=None, description="TP1 verrouillé du signal"),
+    tp2: float | None = Query(default=None, description="TP2 verrouillé du signal"),
+    tp3: float | None = Query(default=None, description="TP3 Runner verrouillé"),
+    tp4: float | None = Query(default=None, description="TP4 Runner verrouillé"),
+    runner: int | None = Query(default=None, description="1 si Mode Runner actif, 0 sinon"),
     key: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
-    """Push an Antigravity Chat Agent verified signal + PNG chart directly to Telegram."""
+    """Push an Antigravity Chat Agent verified signal + PNG chart directly to Telegram with locked MT5 levels."""
     _check_cron_auth(key, authorization)
     watchlist = load_verified_deriv_watchlist()
     item = _resolve_watchlist_item(symbol, watchlist)
@@ -337,41 +376,102 @@ async def api_antigravity_signal(
     raw = await fetch_all_market_data([item])
     bundle = prepare_chart_bundle(item, raw.get((item["symbol"], "5"), []), raw.get((item["symbol"], "60"), []))
     r = bundle["analysis"]
+    v_up = verdict.upper()
+
+    # Lock original signal levels so VALIDE_VISUEL never shifts prices or loses the green/red TP/SL box on the PNG
+    if tier:
+        r["status"] = tier
+    elif v_up in ("VALIDE_VISUEL", "DETECTE") and not str(r.get("status", "")).startswith(("A+", "B+")):
+        r["status"] = f"A+_{r.get('bias', 'BUY')}"
+        r["score"] = max(int(r.get("score") or 90), 90)
+    if entry is not None:
+        r["entry_est"] = entry
+    if sl is not None:
+        r["sl_est"] = sl
+    if tp1 is not None:
+        r["tp1_est"] = tp1
+    if tp2 is not None:
+        r["tp2_est"] = tp2
+    if tp3 is not None:
+        r["tp3_est"] = tp3
+    if tp4 is not None:
+        r["tp4_est"] = tp4
+    if runner is not None:
+        r["runner_ok"] = bool(runner == 1)
+    if entry is not None and sl is not None:
+        from scripts.scan_14_deriv import compute_lot_risk
+
+        lot_info = compute_lot_risk(item, float(entry), float(sl))
+        r.update(lot_info)
+
     png_bytes = render_chart_png(bundle)
 
-    v_map = {
-        "VALIDE_VISUEL": "✅ VALIDÉ PAR ANTIGRAVITY (CHAT + VÉRIFICATION VISUELLE)",
-        "DETECTE": "🛰️ DÉTECTÉ EN DIRECT PAR SENTINELLE ANTIGRAVITY (CHAT)",
-        "REJETE_VISUEL": "⛔ REJETÉ PAR ANTIGRAVITY APRÈS VÉRIFICATION VISUELLE",
-        "INFO": "🧠 ANALYSE EN DIRECT D'ANTIGRAVITY (CHAT)",
-    }
-    v_header = v_map.get(verdict.upper(), f"🧠 SIGNAL ANTIGRAVITY ({html.escape(verdict)})")
+    is_buy = "SELL" not in str(r.get("status", "")) and str(r.get("bias", "BUY")) != "SELL"
+    side_word = "🟢 ACHAT (BUY)" if is_buy else "🔴 VENTE (SELL)"
     lot_sugg = r.get("suggested_lot_2usd")
     est_risk = r.get("est_risk_at_suggested_lot")
-    min_risk = r.get("min_lot_risk_usd")
     lot_line = (
-        f"💰 <b>Lot conseillé ($2) :</b> <code>{lot_sugg}</code> "
-        f"(Risque ≈ <code>${est_risk:.2f}</code> | Lot min = <code>${min_risk:.2f}</code>)\n"
-        if None not in (lot_sugg, est_risk, min_risk)
+        f"• 📦 <b>Lot conseillé ($2) :</b> <code>{lot_sugg}</code> <i>(Risque ≈ ${est_risk:.2f})</i>\n"
+        if None not in (lot_sugg, est_risk)
+        else ""
+    )
+    limit_txt = _compute_max_entry_limit(r)
+    limit_label = "ne pas acheter au-dessus" if is_buy else "ne pas vendre en-dessous"
+    limit_line = (
+        f"• 🚦 <b>Prix limite max :</b> <code>{limit_txt}</code> <i>({limit_label})</i>\n"
+        if limit_txt is not None
         else ""
     )
     runner_line = _format_runner_line(r)
-    base_caption = (
-        f"🧠 <b>NOTIFICATION DIRECTE D'ANTIGRAVITY (DU CHAT)</b>\n"
-        f"{v_header}\n\n"
-        f"📌 <b>{html.escape(str(r['name']))}</b> (<code>{html.escape(str(r['deriv_code']))}</code>) | "
-        f"<b>{html.escape(str(r['status']))}</b> ({r['score']}/100)\n"
-        f"• <b>Entrée / Fermé ({html.escape(str(r.get('closed_bar_utc', 'N/D')))}) :</b> <code>{r.get('entry_est')}</code> "
-        f"(Live : <code>{r.get('live_price')}</code>)\n"
-        f"• <b>SL :</b> <code>{r.get('sl_est')}</code> | <b>TP1 (2.0R) :</b> <code>{r.get('tp1_est')}</code> | "
-        f"<b>TP2 (2.5R) :</b> <code>{r.get('tp2_est')}</code>\n"
-        f"{runner_line}"
-        f"{lot_line}"
-        f"⚙️ <b>Moteur :</b> {html.escape(str(r.get('kumo_state')))} | <code>ADX {r.get('adx')}</code> | "
-        f"<code>RSI 1h {r.get('rsi_1h')}</code> | <code>R:R {r.get('rr_struct')}</code>"
-    )
-    if comment.strip():
-        note_prefix = "\n💬 <b>Note Antigravity :</b> <i>"
+
+    if v_up.startswith("REJET"):
+        base_caption = (
+            f"🧠 <b>NOTIFICATION DIRECTE D'ANTIGRAVITY (DU CHAT)</b>\n"
+            f"⛔ <b>SIGNAL ANNULÉ — NE PAS PRENDRE SUR MT5</b>\n\n"
+            f"📌 <b>{html.escape(str(r['name']))}</b> (<code>{html.escape(str(r['deriv_code']))}</code>)\n"
+            f"• <b>Prix au signal :</b> <code>{r.get('entry_est')}</code> <i>(Live : {r.get('live_price')})</i>\n"
+            f"• <b>Moteur :</b> {html.escape(str(r.get('kumo_state')))} | ADX <code>{r.get('adx')}</code> | RSI 1h <code>{r.get('rsi_1h')}</code>"
+        )
+        note_prefix = "\n\n🚫 <b>Raison du rejet :</b>\n<i>"
+    elif v_up == "DETECTE":
+        base_caption = (
+            f"🧠 <b>NOTIFICATION DIRECTE D'ANTIGRAVITY (DU CHAT)</b>\n"
+            f"🛰️ <b>1/2 — SIGNAL DÉTECTÉ (PRÉPARE MT5, VÉRIF EN COURS...)</b>\n\n"
+            f"<b>{side_word} — {html.escape(str(r['name']))} (<code>{html.escape(str(r['deriv_code']))}</code>)</b>\n"
+            f"🏆 <b>{html.escape(str(r['status']))} ({r['score']}/100)</b> • <code>5m</code> ({html.escape(str(r.get('closed_bar_utc', 'N/D')))})\n\n"
+            f"📋 <b>ORDRES MT5 À PRÉPARER :</b>\n"
+            f"{lot_line}"
+            f"• 🎯 <b>Entrée :</b> <code>{r.get('entry_est')}</code> <i>(Live : {r.get('live_price')})</i>\n"
+            f"{limit_line}"
+            f"• 🛑 <b>Stop Loss (SL) :</b> <code>{r.get('sl_est')}</code>\n"
+            f"• 💰 <b>TP1 (2.0R) :</b> <code>{r.get('tp1_est')}</code>\n"
+            f"• 🎯 <b>TP2 (2.5R) :</b> <code>{r.get('tp2_est')}</code>\n"
+            f"{runner_line}"
+            f"⚙️ <i>{html.escape(str(r.get('kumo_state')))} • ADX {r.get('adx')} • RSI 1h {r.get('rsi_1h')} • R:R {r.get('rr_struct')}</i>"
+        )
+        note_prefix = "\n⏳ <b>Statut :</b> <i>"
+    else:
+        v_header = (
+            "✅ <b>2/2 — FEU VERT VISUEL ANTIGRAVITY (TU PEUX EXÉCUTER)</b>"
+            if v_up == "VALIDE_VISUEL"
+            else f"🧠 <b>ANALYSE EN DIRECT D'ANTIGRAVITY ({html.escape(verdict)})</b>"
+        )
+        base_caption = (
+            f"🧠 <b>NOTIFICATION DIRECTE D'ANTIGRAVITY (DU CHAT)</b>\n"
+            f"{v_header}\n\n"
+            f"<b>{side_word} — {html.escape(str(r['name']))} (<code>{html.escape(str(r['deriv_code']))}</code>)</b>\n"
+            f"🏆 <b>{html.escape(str(r['status']))} ({r['score']}/100)</b>\n\n"
+            f"📋 <b>ORDRES MT5 (1 tap sur un prix pour copier) :</b>\n"
+            f"{lot_line}"
+            f"• 🎯 <b>Entrée :</b> <code>{r.get('entry_est')}</code> <i>(Live : {r.get('live_price')})</i>\n"
+            f"{limit_line}"
+            f"• 🛑 <b>Stop Loss (SL) :</b> <code>{r.get('sl_est')}</code>\n"
+            f"• 💰 <b>TP1 (2.0R) :</b> <code>{r.get('tp1_est')}</code>\n"
+            f"• 🎯 <b>TP2 (2.5R) :</b> <code>{r.get('tp2_est')}</code>\n"
+            f"{runner_line}"
+            f"⚙️ <i>{html.escape(str(r.get('kumo_state')))} • ADX {r.get('adx')} • RSI 1h {r.get('rsi_1h')} • R:R {r.get('rr_struct')}</i>"
+        )
+        note_prefix = "\n\n💬 <b>Contrôle TradingView :</b> <i>"
         note_suffix = "</i>\n"
         max_escaped = max(0, 1024 - len(base_caption) - len(note_prefix) - len(note_suffix))
         raw_c = comment.strip()

@@ -362,6 +362,7 @@ def render_chart_png(bundle: dict[str, Any]) -> bytes:
         _draw_price_tag(draw, ylive, f"LIVE {_fmt_price(float(live_p), prec)}", (0, 176, 255, 255), (5, 18, 28, 255), font_axis, occupied_y)
 
     if is_setup and None not in (entry_est, sl_est, tp1_est):
+        _draw_price_tag(draw, price_y(float(entry_est)), f"ENT {_fmt_price(float(entry_est), prec)}", (210, 224, 242, 255), (10, 16, 26, 255), font_xs, occupied_y)
         _draw_price_tag(draw, price_y(float(sl_est)), f"SL {_fmt_price(float(sl_est), prec)}", (242, 54, 69, 255), (255, 255, 255, 255), font_xs, occupied_y)
         _draw_price_tag(draw, price_y(float(tp1_est)), f"TP1 {_fmt_price(float(tp1_est), prec)}", (8, 153, 129, 255), (255, 255, 255, 255), font_xs, occupied_y)
         if tp2_est is not None:
@@ -389,7 +390,7 @@ def render_chart_png(bundle: dict[str, Any]) -> bytes:
     # Footer watermark
     draw.text(
         (MARGIN_L, IMG_H - 22),
-        "Antigravity Deriv Sniper v2.4 • Memoire 50h SMC + Ichimoku (9,26,52,26) • Prop-Firm 10$ (1R = 2$)",
+        "Antigravity Deriv Sniper v2.8 • Memoire 50h SMC + 10j 1h FVG + Ichimoku • Prop-Firm 10$ (1R = 2$)",
         fill=TEXT_MUTED,
         font=font_xs,
     )
