@@ -346,6 +346,23 @@ class TestCloudApi(unittest.TestCase):
         self.assertIn("$15.00", stats_msg)
         self.assertIn("7.5R", stats_msg)
 
+    def test_analyze_symbol_runner_ok_uses_dmi_adx(self) -> None:
+        from scripts.scan_14_deriv import analyze_symbol
+
+        meta = {
+            "rank": 1,
+            "name": "Jump 75 Index",
+            "symbol": "DERIV:JUMP_75_INDEX",
+            "deriv_code": "JD75",
+        }
+        bars_5m = _sample_bars(count=150, start_price=100.0, step=0.25)
+        bars_60m = _sample_bars(count=60, start_price=90.0, step=0.20)
+        res = analyze_symbol(meta, bars_5m, bars_60m)
+        self.assertIn("runner_ok", res)
+        self.assertIsNotNone(res["adx"])
+        self.assertGreaterEqual(res["adx"], 32.0)
+        self.assertTrue(res["runner_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

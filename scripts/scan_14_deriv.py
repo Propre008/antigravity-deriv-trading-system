@@ -821,7 +821,7 @@ def _analyze_with_context(
         "tp3_est": round(best["tp3_est"], prec) if best.get("tp3_est") is not None else None,
         "tp4_est": round(best["tp4_est"], prec) if best.get("tp4_est") is not None else None,
         "runner_ok": bool(
-            best.get("runner_clear") and float(best.get("rr_struct") or 0.0) >= 2.5 and float(adx or 0.0) >= 32.0
+            best.get("runner_clear") and float(best.get("rr_struct") or 0.0) >= 2.5 and float(dmi["adx"] or 0.0) >= 32.0
         ),
         "rr_struct": best["rr_struct"],
         "extension_atr": extension_atr,
