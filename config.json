@@ -1,12 +1,12 @@
 {
-  "account_name": "Deriv CFD Micro-Challenge 10$ (2$/trade)",
+  "account_name": "Deriv CFD Prop-Firm 30$ (2.50$/trade · max 6$)",
   "currency": "USD",
-  "initial_capital_usd": 10.0,
+  "initial_capital_usd": 30.0,
   "total_risk_pct": 100.0,
   "hard_equity_floor_usd": 0.0,
-  "risk_per_trade_usd": 2.0,
+  "risk_per_trade_usd": 2.5,
   "max_trades_per_day": null,
-  "max_trades_rule": "Dynamique — uniquement sur SETUP VALIDE (zero sur-trading)",
+  "max_trades_rule": "Dynamique — uniquement sur SETUP A+ VALIDE (zero sur-trading)",
   "min_planned_rr": 2.0,
   "soft_daily_loss_warning_r": -2.0,
   "soft_consecutive_loss_warning": 2

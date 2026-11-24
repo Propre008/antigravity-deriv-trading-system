@@ -142,14 +142,14 @@ class JournalStore:
         self.screenshots_dir.mkdir(parents=True, exist_ok=True)
         if not self.config_path.exists():
             default_cfg = {
-                "account_name": "Deriv CFD Micro-Challenge 10$ (2$/trade)",
+                "account_name": "Deriv CFD Prop-Firm 30$ (2.50$/trade · max 6$)",
                 "currency": "USD",
-                "initial_capital_usd": 10.0,
+                "initial_capital_usd": 30.0,
                 "total_risk_pct": 100.0,
                 "hard_equity_floor_usd": 0.0,
-                "risk_per_trade_usd": 2.0,
+                "risk_per_trade_usd": 2.5,
                 "max_trades_per_day": None,
-                "max_trades_rule": "Dynamique — uniquement sur SETUP VALIDE",
+                "max_trades_rule": "Dynamique — uniquement sur SETUP A+ VALIDE",
                 "min_planned_rr": 2.0,
                 "soft_daily_loss_warning_r": -2.0,
                 "soft_consecutive_loss_warning": 2,
@@ -735,7 +735,7 @@ def build_dashboard_html(store: JournalStore, config: dict[str, Any], trades: li
     if not trade_rows_html:
         trade_rows_html.append(
             '<tr><td colspan="9" class="muted" style="text-align:center;padding:24px;">'
-            "Aucun trade enregistré — journal vierge prêt ($10.00 capital · 5 balles de $2.00).</td></tr>"
+            f"Aucun trade enregistré — journal vierge prêt (${s['initial_capital_usd']:.2f} capital · {s['bullets_left']} balles de ${s['risk_per_trade_usd']:.2f}).</td></tr>"
         )
 
     daily_rows = []
@@ -834,7 +834,7 @@ def build_dashboard_html(store: JournalStore, config: dict[str, Any], trades: li
       <div class="sub {pnl_cls_main}">{fmt_signed(s['net_pnl_usd'], 2, '$')} ({fmt_signed(s['net_pnl_pct'], 1, '', '%')}) · {fmt_signed(s['cum_r'], 2, '', 'R')}</div>
     </div>
     <div class="kpi">
-      <div class="lbl">Balles de ${s['risk_per_trade_usd']:.0f} restantes</div>
+      <div class="lbl">Balles de ${s['risk_per_trade_usd']:.2f} restantes</div>
       <div class="val">{s['bullets_left']}</div>
       <div class="bullets">{bullets_dots}</div>
     </div>
@@ -1115,7 +1115,7 @@ def cmd_close(store: JournalStore, args: argparse.Namespace) -> int:
 
     print(
         f"CLOSED {target['trade_id']} | {status} {realized_r:+.2f}R ({pnl_usd:+.2f}$) "
-        f"| Equity: ${s['equity_usd']:.2f} | Balles $2: {s['bullets_left']} | Garde-fou: {s['guardrail_status']}"
+        f"| Equity: ${s['equity_usd']:.2f} | Balles ${s['risk_per_trade_usd']:.2f}: {s['bullets_left']} | Garde-fou: {s['guardrail_status']}"
     )
     for w in s["warnings"]:
         print(f"WARNING: {w}")
@@ -1153,7 +1153,7 @@ def cmd_stats(store: JournalStore, args: argparse.Namespace) -> int:
     print(
         f"Equity: ${s['equity_usd']:.2f} ({fmt_signed(s['net_pnl_usd'], 2, '$')} / "
         f"{fmt_signed(s['net_pnl_pct'], 1, '', '%')} / {fmt_signed(s['cum_r'], 2, '', 'R')}) "
-        f"| Balles ${s['risk_per_trade_usd']:.0f}: {s['bullets_left']} | Statut: {s['guardrail_status']}"
+        f"| Balles ${s['risk_per_trade_usd']:.2f}: {s['bullets_left']} | Statut: {s['guardrail_status']}"
     )
     print(
         f"Trades: {s['closed_count']} clos ({s['wins']}W/{s['losses']}L/{s['be']}BE) "

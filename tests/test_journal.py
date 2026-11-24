@@ -26,8 +26,8 @@ class TestTradingJournalPro(unittest.TestCase):
     def test_empty_journal_nd_discipline_and_bullets(self) -> None:
         cfg = self.store.load_config()
         s = journal.compute_analytics(cfg, [])
-        self.assertEqual(s["equity_usd"], 10.0)
-        self.assertEqual(s["bullets_left"], 5)
+        self.assertEqual(s["equity_usd"], 30.0)
+        self.assertEqual(s["bullets_left"], 12)
         self.assertEqual(s["guardrail_status"], "GREEN")
         self.assertIsNone(s["win_rate"])
         self.assertIsNone(s["expectancy_r"])
@@ -88,7 +88,7 @@ class TestTradingJournalPro(unittest.TestCase):
         self.assertTrue((self.root / t["screenshot_before"]).exists())
         self.assertTrue((self.root / t["notes_file"]).exists())
 
-        # Close at TP2 (3685) -> +2.25R -> +$4.50 -> Equity $14.50 -> 7 bullets
+        # Close at TP2 (3685) -> +2.25R -> +$5.62 -> Equity $35.62 -> 14 bullets (1R=$2.50)
         rc2 = journal.main(
             [
                 "--root",
@@ -115,20 +115,20 @@ class TestTradingJournalPro(unittest.TestCase):
         self.assertEqual(rc2, 0)
         cfg = self.store.load_config()
         s = journal.compute_analytics(cfg, self.store.load_trades())
-        self.assertEqual(s["equity_usd"], 14.50)
+        self.assertEqual(s["equity_usd"], 35.62)
         self.assertEqual(s["cum_r"], 2.25)
-        self.assertEqual(s["bullets_left"], 7)
+        self.assertEqual(s["bullets_left"], 14)
         self.assertEqual(s["win_rate"], 100.0)
         self.assertEqual(s["profit_factor"], "INF")
         self.assertEqual(s["compliance_pct"], 100.0)
         self.assertTrue(self.store.dashboard_path.exists())
         html_text = self.store.dashboard_path.read_text(encoding="utf-8")
         self.assertIn("DERIV:JUMP_75_INDEX", html_text)
-        self.assertIn("$14.50", html_text)
+        self.assertIn("$35.62", html_text)
 
     def test_consecutive_losses_caution_and_stop_guardrail(self) -> None:
         today = journal.utc_now_iso()[:10]
-        # 2 consecutive -1R losses today -> CAUTION (-2R daily + 2 consecutive)
+        # 2 consecutive -1R losses ($2.50 each) today -> CAUTION (-2R daily + 2 consecutive)
         for idx in (1, 2):
             journal.main(
                 [
@@ -168,16 +168,16 @@ class TestTradingJournalPro(unittest.TestCase):
             )
         cfg = self.store.load_config()
         s = journal.compute_analytics(cfg, self.store.load_trades())
-        self.assertEqual(s["equity_usd"], 6.00)
-        self.assertEqual(s["bullets_left"], 3)
+        self.assertEqual(s["equity_usd"], 25.00)
+        self.assertEqual(s["bullets_left"], 10)
         self.assertEqual(s["guardrail_status"], "CAUTION")
         self.assertEqual(s["current_loss_streak"], 2)
         self.assertEqual(s["compliance_pct"], 0.0)
-        self.assertEqual(s["max_dd_usd"], 4.0)
-        self.assertEqual(s["max_dd_pct"], 40.0)
+        self.assertEqual(s["max_dd_usd"], 5.0)
+        self.assertEqual(s["max_dd_pct"], 16.67)
 
-        # 3 more losses -> Equity $0.00 -> STOP guardrail
-        for idx in (3, 4, 5):
+        # 10 more losses -> Equity $0.00 -> STOP guardrail (12 * $2.50 = $30.00)
+        for idx in range(3, 13):
             journal.main(
                 [
                     "--root",
@@ -194,7 +194,7 @@ class TestTradingJournalPro(unittest.TestCase):
                     "--tp2",
                     "7325",
                     "--opened-at",
-                    f"{today}T09:0{idx}:00Z",
+                    f"{today}T09:{idx:02d}:00Z",
                 ]
             )
             journal.main(
@@ -203,11 +203,11 @@ class TestTradingJournalPro(unittest.TestCase):
                     str(self.root),
                     "close",
                     "--id",
-                    f"TRD-{today.replace('-', '')}-00{idx}",
+                    f"TRD-{today.replace('-', '')}-{idx:03d}",
                     "--exit",
                     "7290",
                     "--closed-at",
-                    f"{today}T09:3{idx}:00Z",
+                    f"{today}T09:{idx + 30:02d}:00Z",
                 ]
             )
         s2 = journal.compute_analytics(cfg, self.store.load_trades())
@@ -253,7 +253,7 @@ class TestTradingJournalPro(unittest.TestCase):
             ]
         )
         s = journal.compute_analytics(self.store.load_config(), self.store.load_trades())
-        self.assertEqual(s["equity_usd"], 10.0)
+        self.assertEqual(s["equity_usd"], 30.0)
         self.assertEqual(s["closed_count"], 0)
         self.assertEqual(s["cancelled_count"], 1)
 

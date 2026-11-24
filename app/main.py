@@ -18,14 +18,19 @@ from app.chart_renderer import render_chart_png
 from app.storage import CloudStateStore
 from scripts.journal import fmt_num, fmt_signed
 from scripts.scan_14_deriv import (
+    ALERT_COOLDOWN_S,
+    EXTENSION_MAX_ATR,
+    TARGET_RISK_USD,
     fetch_all_market_data,
     get_mt5_asset_meta,
+    is_signal_in_cooldown,
     load_verified_deriv_watchlist,
+    make_alert_key,
     prepare_chart_bundle,
     run_once_async,
 )
 
-app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.8.2")
+app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.9.0")
 store = CloudStateStore()
 
 SYMBOL_ALIASES = {
@@ -239,11 +244,16 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     min_risk = row.get("min_lot_risk_usd")
     if lot_sugg is not None and est_risk is not None and min_risk is not None:
         lot_line = (
-            f"• 📦 <b>Lot conseillé ($2) :</b> <code>{lot_sugg}</code> "
+            f"• 📦 <b>Lot conseillé (${TARGET_RISK_USD:.2f}) :</b> <code>{lot_sugg}</code> "
             f"<i>(Risque ≈ ${est_risk:.2f})</i>\n"
         )
     else:
         lot_line = ""
+    min_risk_warn = (
+        f"⚠️ <i>Lot min Deriv ~${float(min_risk):.2f} (&gt;$3.50, plafond $6.00).</i>\n"
+        if min_risk is not None and float(min_risk) > 3.50
+        else ""
+    )
 
     limit_txt = _compute_max_entry_limit(row)
     limit_label = "ne pas acheter au-dessus" if is_buy else "ne pas vendre en-dessous"
@@ -278,6 +288,7 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         f"• 💰 <b>TP1 (2.0R) :</b> <code>{row.get('tp1_est')}</code>\n"
         f"• 🎯 <b>TP2 (2.5R) :</b> <code>{row.get('tp2_est')}</code>\n"
         f"{runner_line}"
+        f"{min_risk_warn}"
         f"{ext_warn_line}"
         f"{spread_warn}\n"
         f"⚙️ <i>{trig} • {kumo} • ADX {row.get('adx')} • RSI 1h {row.get('rsi_1h')} • R:R {row.get('rr_struct')}</i>"
@@ -327,19 +338,25 @@ def _format_radar_summary(payload: dict[str, Any], header_label: str | None = No
     return "\n".join(lines)
 
 
-def _format_reward_paliers(equity_usd: float) -> str:
-    """Format Prop-Firm reward milestone ladder ($20 -> $40 -> $60 -> $100)."""
-    tiers = (20.0, 40.0, 60.0, 100.0)
+def _format_reward_paliers(equity_usd: float, initial_capital_usd: float = 30.0) -> str:
+    """Format Prop-Firm reward milestone ladder dynamically for $30 (or legacy $10) base capital."""
+    if initial_capital_usd >= 25.0:
+        tiers = (50.0, 75.0, 100.0, 150.0)
+        base_cap = initial_capital_usd
+    else:
+        tiers = (20.0, 40.0, 60.0, 100.0)
+        base_cap = 10.0
     unlocked = [t for t in tiers if equity_usd >= t]
     badges = " · ".join(f"{'✅' if equity_usd >= t else '🔒'}${int(t)}" for t in tiers)
     next_tier = next((t for t in tiers if equity_usd < t), None)
     if next_tier is None:
         return f"🏆 <b>Paliers :</b> {badges} (Tous débloqués !)"
-    prev_tier = unlocked[-1] if unlocked else 10.0
+    prev_tier = unlocked[-1] if unlocked else base_cap
     span = max(next_tier - prev_tier, 1.0)
     pct = max(0, min(100, int(round(((equity_usd - prev_tier) / span) * 100))))
     rem_usd = max(next_tier - equity_usd, 0.0)
-    rem_r = rem_usd / 2.0
+    unit_r = max(TARGET_RISK_USD if initial_capital_usd >= 25.0 else 2.0, 0.1)
+    rem_r = rem_usd / unit_r
     return (
         f"🏆 <b>Paliers :</b> {badges}\n"
         f"🎯 <b>Prochain objectif (${int(next_tier)}) :</b> <code>{pct}%</code> "
@@ -349,12 +366,16 @@ def _format_reward_paliers(equity_usd: float) -> str:
 
 def _format_stats_message(s: dict[str, Any]) -> str:
     pf = s["profit_factor"] if isinstance(s["profit_factor"], str) else fmt_num(s["profit_factor"], 2)
-    paliers_line = _format_reward_paliers(float(s.get("equity_usd") or 0.0))
+    eq_f = float(s.get("equity_usd") or 0.0)
+    inferred_init = eq_f - float(s.get("net_pnl_usd") or 0.0)
+    init_cap = float(s.get("initial_capital_usd") or (inferred_init if inferred_init > 0 else 30.0))
+    unit_r = float(s.get("risk_per_trade_usd") or TARGET_RISK_USD)
+    paliers_line = _format_reward_paliers(eq_f, initial_capital_usd=init_cap)
     lines = [
         f"💼 <b>{html.escape(str(s['account_name']))}</b>",
         f"💰 <b>Equity :</b> <code>${s['equity_usd']:.2f}</code> ({fmt_signed(s['net_pnl_usd'], 2, '$')} / {fmt_signed(s['cum_r'], 2, '', 'R')})",
         f"{paliers_line}",
-        f"🎯 <b>Balles $2 (1R) :</b> <code>{s['bullets_left']}</code> | 🛡️ <b>Garde-fou :</b> <b>{s['guardrail_status']}</b>",
+        f"🎯 <b>Balles ${unit_r:.2f} (1R) :</b> <code>{s['bullets_left']}</code> | 🛡️ <b>Garde-fou :</b> <b>{s['guardrail_status']}</b>",
         f"📊 <b>Trades :</b> {s['closed_count']} clos ({s['wins']}W / {s['losses']}L / {s['be']}BE) | {s['open_trades_count']} ouvert(s)",
         f"📈 <b>WinRate :</b> {fmt_num(s['win_rate'], 1, '', '%')} | <b>PF :</b> {pf} | <b>Exp :</b> {fmt_signed(s['expectancy_r'], 2, '', 'R')}",
     ]
@@ -375,7 +396,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "service": "antigravity-deriv-sniper",
-        "version": "v2.8.2-cloud",
+        "version": "v2.9-cloud",
         "blob_configured": store.has_blob,
     }
 
@@ -474,7 +495,7 @@ async def api_antigravity_signal(
         est_r = lot_info.get("est_risk_at_suggested_lot")
         r["pre_stage_watch"] = ""
         if sugg_l is not None and est_r is not None:
-            r["note"] = f"Niveaux verrouilles ({r.get('status')}) | Lot $2: {sugg_l} (~${est_r:.2f})"
+            r["note"] = f"Niveaux verrouilles ({r.get('status')}) | Lot ${TARGET_RISK_USD:.2f}: {sugg_l} (~${est_r:.2f})"
         else:
             r["note"] = f"Niveaux verrouilles ({r.get('status')})"
 
@@ -487,7 +508,7 @@ async def api_antigravity_signal(
     lot_sugg = r.get("suggested_lot_2usd")
     est_risk = r.get("est_risk_at_suggested_lot")
     lot_line = (
-        f"• 📦 <b>Lot conseillé ($2) :</b> <code>{lot_sugg}</code> <i>(Risque ≈ ${est_risk:.2f})</i>\n"
+        f"• 📦 <b>Lot conseillé (${TARGET_RISK_USD:.2f}) :</b> <code>{lot_sugg}</code> <i>(Risque ≈ ${est_risk:.2f})</i>\n"
         if None not in (lot_sugg, est_risk)
         else ""
     )
@@ -649,21 +670,21 @@ async def api_scan(
     fresh_candidates = [
         h
         for h in payload["actionable"]
-        if (h.get("extension_atr") is None or float(h["extension_atr"]) <= 1.20)
+        if str(h.get("status", "")).startswith("A+")
+        and (h.get("extension_atr") is None or float(h["extension_atr"]) <= EXTENSION_MAX_ATR)
         and h.get("risk_ok_2usd") is not False
         and h.get("closed_bar_ts") is not None
         and (now_ts - float(h["closed_bar_ts"])) < 600.0
     ]
 
-    # Economy guard: ONLY touch Vercel Blob if there is an actual fresh non-extended A+/B+ candidate.
+    # Economy guard: ONLY touch Vercel Blob if there is an actual fresh non-extended A+ candidate.
     if fresh_candidates and chat_id:
         sent_keys = await store.load_alerts()
-        sent_set = set(sent_keys)
         new_keys_added = False
 
         for hit in fresh_candidates:
-            dedup_key = f"{hit['symbol']}|{hit['closed_bar_ts']}"
-            if dedup_key in sent_set:
+            hit_dir = "SELL" if "SELL" in str(hit.get("status", "")) or str(hit.get("bias")) == "SELL" else "BUY"
+            if is_signal_in_cooldown(sent_keys, str(hit["symbol"]), hit_dir, float(hit["closed_bar_ts"]), ALERT_COOLDOWN_S):
                 continue
             msg, markup = _format_signal_ticket(hit)
             ok = False
@@ -686,8 +707,7 @@ async def api_scan(
             if not ok:
                 ok = await send_telegram_message(chat_id, msg, reply_markup=markup)
             if ok:
-                sent_keys.append(dedup_key)
-                sent_set.add(dedup_key)
+                sent_keys.append(make_alert_key(str(hit["symbol"]), float(hit["closed_bar_ts"]), hit_dir))
                 new_keys_added = True
                 alerts_sent.append(
                     {"symbol": hit["symbol"], "status": hit["status"], "entry": hit["entry_est"], "bar": hit["closed_bar_utc"]}
@@ -725,7 +745,7 @@ def _format_chart_card(r: dict[str, Any], title_prefix: str = "📊") -> tuple[s
     min_risk = r.get("min_lot_risk_usd")
     lot_sugg = r.get("suggested_lot_2usd")
     risk_txt = (
-        f"• <b>Lot $2 :</b> <code>{lot_sugg}</code> | <b>Risque lot min :</b> <code>${min_risk:.2f}</code>\n"
+        f"• <b>Lot ${TARGET_RISK_USD:.2f} :</b> <code>{lot_sugg}</code> | <b>Risque lot min :</b> <code>${min_risk:.2f}</code>\n"
         if min_risk is not None and lot_sugg is not None
         else ""
     )
@@ -761,7 +781,7 @@ async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tup
             f"• /scan — Scanner les {total_wl} indices en direct\n"
             "• /top — Setups A+, B+ et Pullbacks pré-ciblés\n"
             "• /chart R_50 — Fiche &amp; lien direct TradingView\n"
-            "• /stats — État du compte ($10 / 1R=$2)\n"
+            "• /stats — État du compte ($30 / 1R=$2.50 · max $6)\n"
             "• /open /close — Journaliser tes trades MT5\n"
             f"• /help — Guide École de Trading &amp; liste des {total_wl} codes"
         )
@@ -849,7 +869,7 @@ async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tup
             return (
                 f"🏁 <b>Trade clôturé : <code>{row['trade_id']}</code> ({row['status']})</b>\n"
                 f"• Résultat : <code>{row['realized_r']}R</code> (<code>${row['pnl_usd']}</code>)\n"
-                f"• Nouvelle Equity : <code>${stats['equity_usd']:.2f}</code> | Balles $2 : <code>{stats['bullets_left']}</code> | Garde-fou : <b>{stats['guardrail_status']}</b>"
+                f"• Nouvelle Equity : <code>${stats['equity_usd']:.2f}</code> | Balles ${float(stats.get('risk_per_trade_usd') or TARGET_RISK_USD):.2f} : <code>{stats['bullets_left']}</code> | Garde-fou : <b>{stats['guardrail_status']}</b>"
             ), None
         except Exception as exc:
             return f"❌ Erreur <code>/close</code> : {html.escape(str(exc))}", None
@@ -864,10 +884,10 @@ async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tup
     help_msg = (
         "🎓 <b>Guide École de Trading &amp; Commandes</b>\n\n"
         "• <b>ABOVE / BELOW KUMO</b> : hors du brouillard Ichimoku (seul endroit autorisé)\n"
-        "• <b>ADX ≥ 23</b> : moteur assez puissant pour éviter le range plat\n"
-        "• <b>RSI 1h [25..68]</b> : pas en surchauffe sur le 1h\n"
-        "• <b>R:R ≥ 2.0</b> : minimum +$4.00 visés pour $2.00 risqués\n"
-        "• <b>Anti-Poursuite ≤ 0.40 ATR</b> : on ne chasse jamais une fusée déjà partie\n\n"
+        "• <b>ADX ≥ 25</b> : moteur fort pour éliminer les ranges mous\n"
+        "• <b>RSI 1h [25..68] + A+ uniquement</b> : alertes Telegram filtrées en Mode Sniper Strict (cooldown 30m)\n"
+        "• <b>R:R ≥ 2.0</b> : minimum +$5.00 visés pour $2.50 risqués (plafond lot min $6.00 sur compte $30)\n"
+        "• <b>Anti-Poursuite ≤ 0.40 ATR</b> : bloque tout ticket déjà parti loin de l'entrée\n\n"
         f"📋 <b>{total_wl} Codes Deriv vérifiés :</b>\n{codes}"
     )
     return help_msg, {"inline_keyboard": [[{"text": "🌐 Ouvrir Dashboard Live", "url": app_url}]]}
@@ -972,7 +992,7 @@ async def dashboard_page() -> HTMLResponse:
   </div>
   <div class="grid">
     <div class="card"><div class="k">Equity Prop-Firm</div><div class="v" id="equity">--</div></div>
-    <div class="card"><div class="k">Balles $2 (1R)</div><div class="v" id="bullets">--</div></div>
+    <div class="card"><div class="k">Balles 1R ($2.50)</div><div class="v" id="bullets">--</div></div>
     <div class="card"><div class="k">Garde-Fou</div><div class="v" id="guard">--</div></div>
     <div class="card"><div class="k">Signaux A+ / B+</div><div class="v" id="signals">--</div></div>
     <div class="card"><div class="k">Pullbacks Pré-Ciblés</div><div class="v" id="pullbacks">--</div></div>

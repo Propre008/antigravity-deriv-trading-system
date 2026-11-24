@@ -27,14 +27,14 @@ def _default_config() -> dict[str, Any]:
     if LOCAL_CONFIG_PATH.exists():
         return json.loads(LOCAL_CONFIG_PATH.read_text(encoding="utf-8"))
     return {
-        "account_name": "Deriv CFD Micro-Challenge 10$ (2$/trade)",
+        "account_name": "Deriv CFD Prop-Firm 30$ (2.50$/trade · max 6$)",
         "currency": "USD",
-        "initial_capital_usd": 10.0,
+        "initial_capital_usd": 30.0,
         "total_risk_pct": 100.0,
         "hard_equity_floor_usd": 0.0,
-        "risk_per_trade_usd": 2.0,
+        "risk_per_trade_usd": 2.5,
         "max_trades_per_day": None,
-        "max_trades_rule": "Dynamique — uniquement sur SETUP VALIDE",
+        "max_trades_rule": "Dynamique — uniquement sur SETUP A+ VALIDE",
         "min_planned_rr": 2.0,
         "soft_daily_loss_warning_r": -2.0,
         "soft_consecutive_loss_warning": 2,
@@ -96,6 +96,17 @@ class CloudStateStore:
             data["config"] = _default_config()
         if "trades" not in data:
             data["trades"] = []
+        # Auto-upgrade untouched legacy $10 / 1R=$2.00 cloud config to v2.9 ($30 / 1R=$2.50)
+        cfg = data["config"]
+        if (
+            not data["trades"]
+            and cfg.get("initial_capital_usd") == 10.0
+            and cfg.get("risk_per_trade_usd") == 2.0
+            and "10$" in str(cfg.get("account_name", ""))
+        ):
+            data["config"] = _default_config()
+            if self.has_blob:
+                await self.save_journal(data)
         return data
 
     async def save_journal(self, state: dict[str, Any]) -> None:

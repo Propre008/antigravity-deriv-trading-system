@@ -46,8 +46,11 @@ WATCHLIST_PATH = LOCAL_WATCHLIST_PATH if LOCAL_WATCHLIST_PATH.exists() else HOME
 OUTPUT_PATH = ROOT_DIR / "data" / "latest_scan_14.json"
 WATCHER_LOG_PATH = ROOT_DIR / "data" / "watcher.log"
 
-MAX_MIN_LOT_RISK_USD = 2.50
-TARGET_RISK_USD = 2.00
+MAX_MIN_LOT_RISK_USD = 6.00
+TARGET_RISK_USD = 2.50
+ADX_STRICT_MIN = 25.0
+EXTENSION_MAX_ATR = 0.40
+ALERT_COOLDOWN_S = 1800
 
 FALLBACK_WATCHLIST = [
     {"rank": 1, "name": "Volatility 50 (1s) Index", "symbol": "DERIV:VOLATILITY_50_1S_INDEX", "deriv_code": "1HZ50V", "min_lot": 0.005, "contract_size": 1.0},
@@ -122,6 +125,40 @@ def get_mt5_asset_meta(meta: dict[str, Any]) -> dict[str, str]:
     return {"mt5_name": name, "tick_badge": "", "twin_warning": ""}
 
 
+def make_alert_key(symbol: str, closed_bar_ts: float | int, direction: str) -> str:
+    """Build canonical dedup/cooldown key `SYMBOL|BAR_TS|DIRECTION`."""
+    return f"{symbol}|{int(float(closed_bar_ts))}|{direction.upper()}"
+
+
+def is_signal_in_cooldown(
+    sent_keys: list[str],
+    symbol: str,
+    direction: str,
+    closed_bar_ts: float | int,
+    cooldown_s: float = ALERT_COOLDOWN_S,
+) -> bool:
+    """Return True if exact bar was alerted or same symbol+direction fired within `cooldown_s` (30m)."""
+    target_sym = str(symbol)
+    target_dir = str(direction or "").upper()
+    target_ts = float(closed_bar_ts)
+    for raw_key in sent_keys:
+        parts = str(raw_key).split("|")
+        if len(parts) < 2 or parts[0] != target_sym:
+            continue
+        try:
+            prev_ts = float(parts[1])
+        except ValueError:
+            continue
+        prev_dir = parts[2].upper() if len(parts) >= 3 else ""
+        if int(prev_ts) == int(target_ts):
+            return True
+        if prev_dir and target_dir and prev_dir != target_dir:
+            continue
+        if abs(target_ts - prev_ts) < cooldown_s:
+            return True
+    return False
+
+
 def compute_lot_risk(
     meta: dict[str, Any],
     entry_est: float | None,
@@ -129,7 +166,7 @@ def compute_lot_risk(
     target_risk_usd: float = TARGET_RISK_USD,
     max_min_lot_risk_usd: float = MAX_MIN_LOT_RISK_USD,
 ) -> dict[str, Any]:
-    """Compute real Deriv min-lot USD risk and suggested lot size (capped by MT5 max_lot) for a $2.00 budget."""
+    """Compute real Deriv min-lot USD risk and suggested lot size (capped by MT5 max_lot) for a 1R=$2.50 budget (max $6.00)."""
     code = str(meta.get("deriv_code", ""))
     fb_lot, fb_cs, fb_max = _FALLBACK_SPECS_BY_CODE.get(code, (None, None, None))
     min_lot = float(meta["min_lot"]) if meta.get("min_lot") is not None else fb_lot
@@ -644,7 +681,7 @@ def _evaluate_direction(
             or (not is_buy and c < min(ichi["tenkan"], ichi["kijun"]))
         )
     )
-    adx_strict = adx >= 23.0
+    adx_strict = adx >= ADX_STRICT_MIN
     adx_soft_ok = adx >= 20.0
     rsi_strict = rsi_1h is not None and 25.0 <= rsi_1h <= 68.0
     rsi_soft_ok = rsi_1h is not None and 22.0 <= rsi_1h <= 73.0
@@ -896,7 +933,7 @@ def _analyze_with_context(
     if atr15 is not None and atr15 > 0 and entry_est is not None:
         drift = (live_5m["close"] - entry_est) if best["direction"] == "BUY" else (entry_est - live_5m["close"])
         extension_atr = round(drift / atr15, 2)
-        is_extended = bool(extension_atr > 0.40)
+        is_extended = bool(extension_atr > EXTENSION_MAX_ATR)
 
     lot_info = compute_lot_risk(meta, entry_est, best["sl_est"])
     score_final = best["score"]
@@ -920,13 +957,13 @@ def _analyze_with_context(
     if status.startswith(("A+", "B+")):
         ext_warn = f" [ÉTIRE {extension_atr:+.2f} ATR]" if is_extended else ""
         lot_txt = (
-            f" | Lot $2={lot_info['suggested_lot_2usd']} (Min ${lot_info['min_lot_risk_usd']:.2f})"
+            f" | Lot ${TARGET_RISK_USD:.2f}={lot_info['suggested_lot_2usd']} (Min ${lot_info['min_lot_risk_usd']:.2f})"
             if lot_info["min_lot_risk_usd"] is not None
             else ""
         )
         note = f"VALIDÉ ({best['trigger_kind']}) | SL {_fmt_num(best['sl_est'], prec)} -> TP1 {_fmt_num(best['tp1_est'], prec)}{lot_txt}{ext_warn}"
     elif blocked_by_risk:
-        note = f"Risque lot min ${lot_info['min_lot_risk_usd']:.2f}>$2.50 (compte $10)"
+        note = f"Risque lot min ${lot_info['min_lot_risk_usd']:.2f}>${MAX_MIN_LOT_RISK_USD:.2f} (plafond)"
     elif status == "PULLBACK":
         need = "bougie VERTE fermée" if best["direction"] == "BUY" else "bougie ROUGE fermée"
         note = f"Repli {best['direction']} -> attend {need} | {pre_stage_watch}"
@@ -936,9 +973,9 @@ def _analyze_with_context(
             reasons.append("Brouillard (Nuage)")
         if dmi["adx"] is None:
             reasons.append("ADX N/D")
-        elif dmi["adx"] < 23.0:
-            adx_str = f"{dmi['adx']:.2f}" if dmi["adx"] >= 22.90 else f"{dmi['adx']:.1f}"
-            reasons.append(f"ADX {adx_str}<23")
+        elif dmi["adx"] < ADX_STRICT_MIN:
+            adx_str = f"{dmi['adx']:.2f}" if dmi["adx"] >= (ADX_STRICT_MIN - 0.10) else f"{dmi['adx']:.1f}"
+            reasons.append(f"ADX {adx_str}<{int(ADX_STRICT_MIN)}")
         if rsi_1h is None:
             reasons.append("RSI1h N/D")
         elif not (25.0 <= rsi_1h <= 68.0):
@@ -1116,7 +1153,7 @@ async def run_once_async(
     watches = [r for r in results if r["status"] == "WATCH"]
 
     payload: dict[str, Any] = {
-        "scanner_version": "v2.8.2",
+        "scanner_version": "v2.9",
         "scan_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "elapsed_s": elapsed,
         "symbols_fetched": sum(1 for item in watchlist if (item["symbol"], "5") in raw_data),
@@ -1125,7 +1162,8 @@ async def run_once_async(
         "b_plus_count": len(b_plus),
         "pullback_count": len(pullbacks),
         "watch_count": len(watches),
-        "actionable": a_plus + b_plus,
+        # Mode Sniper Strict v2.9: B+ remains visible in results/b_plus_count, only A+ triggers alerts.
+        "actionable": a_plus,
         "results": results,
     }
     if persist:
@@ -1211,30 +1249,35 @@ def notify_antigravity_telegram(
 
 
 def run_watch(watchlist: list[dict[str, Any]], max_cycles: int) -> int:
-    """Silently scan every 5m close (`0%` LLM quota) and exit 0 on fresh, non-extended A+ or B+ hit."""
-    already_alerted: set[tuple[str, str]] = set()
+    """Silently scan every 5m close (`0%` LLM quota) and exit 0 on fresh, non-extended A+ hit (30m cooldown)."""
+    sent_keys: list[str] = []
     if OUTPUT_PATH.exists():
         try:
             prev = json.loads(OUTPUT_PATH.read_text(encoding="utf-8"))
             for h in prev.get("actionable", []):
-                if h.get("symbol") and h.get("closed_bar_utc"):
-                    already_alerted.add((str(h["symbol"]), str(h["closed_bar_utc"])))
+                if h.get("symbol") and h.get("closed_bar_ts") is not None:
+                    sent_keys.append(make_alert_key(str(h["symbol"]), float(h["closed_bar_ts"]), str(h.get("bias") or "BUY")))
         except Exception:
             pass
 
     for cycle in range(1, max_cycles + 1):
         try:
             payload = run_once(watchlist)
-            hits = payload["actionable"]
+            hits = [h for h in payload["actionable"] if str(h.get("status", "")).startswith("A+")]
             fresh_hits = [
                 h
                 for h in hits
-                if (str(h.get("symbol")), str(h.get("closed_bar_utc"))) not in already_alerted
+                if h.get("symbol")
+                and h.get("closed_bar_ts") is not None
+                and not is_signal_in_cooldown(
+                    sent_keys, str(h["symbol"]), str(h.get("bias") or "BUY"), float(h["closed_bar_ts"]), ALERT_COOLDOWN_S
+                )
                 and not h.get("is_extended")
             ]
             for h in hits:
-                if h.get("symbol") and h.get("closed_bar_utc"):
-                    already_alerted.add((str(h["symbol"]), str(h["closed_bar_utc"])))
+                if h.get("symbol") and h.get("closed_bar_ts") is not None:
+                    sent_keys.append(make_alert_key(str(h["symbol"]), float(h["closed_bar_ts"]), str(h.get("bias") or "BUY")))
+            sent_keys = sent_keys[-60:]
 
             top = payload["results"][0] if payload["results"] else {}
             total_sym = payload.get("total_symbols") or len(watchlist)

@@ -230,13 +230,17 @@ class TestCloudApi(unittest.TestCase):
 
         step_risk = compute_lot_risk({"deriv_code": "STEP_INDEX"}, 7331.6, 7325.72)
         self.assertEqual(step_risk["min_lot_risk_usd"], 5.88)
-        self.assertFalse(step_risk["risk_ok_2usd"])
+        self.assertTrue(step_risk["risk_ok_2usd"])
+
+        step_too_high = compute_lot_risk({"deriv_code": "STEP_INDEX"}, 7331.6, 7325.10)
+        self.assertEqual(step_too_high["min_lot_risk_usd"], 6.5)
+        self.assertFalse(step_too_high["risk_ok_2usd"])
 
         jd75_risk = compute_lot_risk({"deriv_code": "JD75"}, 3950.0, 3920.0)
         self.assertEqual(jd75_risk["min_lot_risk_usd"], 0.3)
         self.assertTrue(jd75_risk["risk_ok_2usd"])
-        self.assertEqual(jd75_risk["suggested_lot_2usd"], 0.06)
-        self.assertEqual(jd75_risk["est_risk_at_suggested_lot"], 1.8)
+        self.assertEqual(jd75_risk["suggested_lot_2usd"], 0.08)
+        self.assertEqual(jd75_risk["est_risk_at_suggested_lot"], 2.4)
 
         ichi = {"state": "ABOVE_KUMO", "tenkan": 102.0, "kijun": 100.0, "tk_bull": True, "tk_bear": False}
         smc = {
@@ -259,7 +263,7 @@ class TestCloudApi(unittest.TestCase):
         weak_bos_bar = {"open": 105.0, "high": 106.2, "low": 103.0, "close": 106.0}  # body=1.0 / range=3.2 = 31% < 40%
 
         low_adx = _evaluate_direction(
-            "BUY", strong_bar, ichi, {"adx": 21.63, "atr15": 1.0, "plus_di": 30.0, "minus_di": 12.0}, 60.0, smc
+            "BUY", strong_bar, ichi, {"adx": 24.5, "atr15": 1.0, "plus_di": 30.0, "minus_di": 12.0}, 60.0, smc
         )
         self.assertEqual(low_adx["cycle_status"], "WATCH")
 
@@ -309,7 +313,7 @@ class TestCloudApi(unittest.TestCase):
             "min_lot_risk_usd": 0.3,
         }
         msg, _ = cloud_main._format_signal_ticket(base_ticket)
-        self.assertIn("Lot conseillé ($2)", msg)
+        self.assertIn("Lot conseillé ($2.50)", msg)
         self.assertIn("0.06", msg)
         self.assertIn("Zone Runner", msg)
         self.assertIn("4055.0", msg)
@@ -628,6 +632,185 @@ class TestCloudApi(unittest.TestCase):
             }
         )
         self.assertIn("17/17", radar_txt)
+
+    def test_v29_sniper_strict_30usd_adx25_aplus_cooldown_extension(self) -> None:
+        import asyncio
+        from scripts.scan_14_deriv import (
+            ADX_STRICT_MIN,
+            ALERT_COOLDOWN_S,
+            EXTENSION_MAX_ATR,
+            MAX_MIN_LOT_RISK_USD,
+            TARGET_RISK_USD,
+            is_signal_in_cooldown,
+            make_alert_key,
+        )
+
+        self.assertEqual(TARGET_RISK_USD, 2.50)
+        self.assertEqual(MAX_MIN_LOT_RISK_USD, 6.00)
+        self.assertEqual(ADX_STRICT_MIN, 25.0)
+        self.assertEqual(EXTENSION_MAX_ATR, 0.40)
+        self.assertEqual(ALERT_COOLDOWN_S, 1800)
+
+        # $30 stats + milestones ($50 -> $75 -> $100 -> $150) + >$3.50 warning
+        stats_30 = asyncio.run(cloud_main.store.get_stats())
+        self.assertEqual(stats_30["equity_usd"], 30.0)
+        self.assertEqual(stats_30["bullets_left"], 12)
+        msg_30 = cloud_main._format_stats_message(stats_30)
+        self.assertIn("🔒$50 · 🔒$75 · 🔒$100 · 🔒$150", msg_30)
+        self.assertIn("Balles $2.50 (1R)", msg_30)
+
+        # Untouched legacy 10$/2$ blob config auto-migrates only when trades == []
+        async def _check_migration() -> tuple[dict, dict]:
+            cloud_main.store._mem["state/journal.json"] = {
+                "config": {
+                    "account_name": "Deriv CFD Micro-Challenge 10$ (2$/trade)",
+                    "initial_capital_usd": 10.0,
+                    "risk_per_trade_usd": 2.0,
+                    "hard_equity_floor_usd": 0.0,
+                    "total_risk_pct": 100.0,
+                    "soft_daily_loss_warning_r": -2.0,
+                    "soft_consecutive_loss_warning": 2,
+                },
+                "trades": [],
+            }
+            migrated = await cloud_main.store.get_stats()
+            await cloud_main.store.open_trade("JD75", "LONG", 3950.0, 3920.0)
+            cloud_main.store._mem["state/journal.json"]["config"]["initial_capital_usd"] = 10.0
+            cloud_main.store._mem["state/journal.json"]["config"]["risk_per_trade_usd"] = 2.0
+            preserved = await cloud_main.store.get_stats()
+            return migrated, preserved
+
+        migrated, preserved = asyncio.run(_check_migration())
+        self.assertEqual(migrated["initial_capital_usd"], 30.0)
+        self.assertEqual(preserved["initial_capital_usd"], 10.0)
+
+        # Cooldown helper: 30m same symbol+direction blocked; opposite dir or >= 30m allowed
+        base_ts = 1795530000.0
+        keys = [make_alert_key("DERIV:VOLATILITY_75_INDEX", base_ts, "BUY")]
+        self.assertTrue(is_signal_in_cooldown(keys, "DERIV:VOLATILITY_75_INDEX", "BUY", base_ts + 900))
+        self.assertFalse(is_signal_in_cooldown(keys, "DERIV:VOLATILITY_75_INDEX", "SELL", base_ts + 900))
+        self.assertFalse(is_signal_in_cooldown(keys, "DERIV:VOLATILITY_75_INDEX", "BUY", base_ts + 1800))
+
+        # Min lot > $3.50 shows warning on ticket
+        step_ticket, _ = cloud_main._format_signal_ticket(
+            {
+                "name": "Step Index",
+                "deriv_code": "STEP_INDEX",
+                "symbol": "DERIV:STEP_INDEX",
+                "status": "A+_BUY",
+                "bias": "BUY",
+                "score": 95,
+                "entry_est": 7331.6,
+                "live_price": 7331.9,
+                "sl_est": 7325.72,
+                "tp1_est": 7343.36,
+                "tp2_est": 7346.3,
+                "atr15": 2.0,
+                "precision": 1,
+                "suggested_lot_2usd": 0.1,
+                "est_risk_at_suggested_lot": 5.88,
+                "min_lot_risk_usd": 5.88,
+            }
+        )
+        self.assertIn("5.88", step_ticket)
+        self.assertIn("plafond $6.00", step_ticket)
+
+        # /api/scan blocks B+, blocks extension > 0.40 ATR, alerts A+, and respects 30m cooldown
+        now_bar = int(time.time()) - 120
+        fake_payload = {
+            "scanner_version": "v2.9",
+            "scan_utc": "2026-11-24 15:35:00 UTC",
+            "elapsed_s": 0.5,
+            "symbols_fetched": 17,
+            "total_symbols": 17,
+            "a_plus_count": 2,
+            "b_plus_count": 1,
+            "pullback_count": 0,
+            "watch_count": 0,
+            "actionable": [
+                {
+                    "name": "Volatility 75 Index",
+                    "deriv_code": "R_75",
+                    "symbol": "DERIV:VOLATILITY_75_INDEX",
+                    "status": "A+_BUY",
+                    "bias": "BUY",
+                    "score": 95,
+                    "closed_bar_ts": now_bar,
+                    "closed_bar_utc": "15:30 UTC",
+                    "entry_est": 46500.0,
+                    "live_price": 46510.0,
+                    "sl_est": 46200.0,
+                    "tp1_est": 47100.0,
+                    "tp2_est": 47250.0,
+                    "atr15": 100.0,
+                    "extension_atr": 0.55,  # > 0.40 -> blocked in v2.9 (used to pass <= 1.20)
+                    "risk_ok_2usd": True,
+                    "precision": 2,
+                },
+                {
+                    "name": "Jump 75 Index",
+                    "deriv_code": "JD75",
+                    "symbol": "DERIV:JUMP_75_INDEX",
+                    "status": "A+_SELL",
+                    "bias": "SELL",
+                    "score": 96,
+                    "closed_bar_ts": now_bar,
+                    "closed_bar_utc": "15:30 UTC",
+                    "entry_est": 3950.0,
+                    "live_price": 3948.0,
+                    "sl_est": 3980.0,
+                    "tp1_est": 3890.0,
+                    "tp2_est": 3875.0,
+                    "atr15": 15.0,
+                    "extension_atr": 0.20,
+                    "risk_ok_2usd": True,
+                    "precision": 2,
+                },
+                {
+                    "name": "Jump 100 Index",
+                    "deriv_code": "JD100",
+                    "symbol": "DERIV:JUMP_100_INDEX",
+                    "status": "B+_BUY",  # B+ must never push even if inside actionable
+                    "bias": "BUY",
+                    "score": 84,
+                    "closed_bar_ts": now_bar,
+                    "closed_bar_utc": "15:30 UTC",
+                    "entry_est": 50.0,
+                    "live_price": 50.05,
+                    "sl_est": 49.5,
+                    "tp1_est": 51.0,
+                    "tp2_est": 51.25,
+                    "atr15": 0.3,
+                    "extension_atr": 0.15,
+                    "risk_ok_2usd": True,
+                    "precision": 4,
+                },
+            ],
+            "results": [
+                {"deriv_code": "JD75", "symbol": "DERIV:JUMP_75_INDEX", "status": "A+_SELL", "score": 96},
+                {"deriv_code": "R_75", "symbol": "DERIV:VOLATILITY_75_INDEX", "status": "A+_BUY", "score": 95},
+                {"deriv_code": "JD100", "symbol": "DERIV:JUMP_100_INDEX", "status": "B+_BUY", "score": 84},
+            ],
+            "_raw_data": {},
+        }
+        with (
+            patch.object(cloud_main, "run_once_async", new=AsyncMock(return_value=fake_payload)),
+            patch.object(cloud_main, "send_telegram_message", new=AsyncMock(return_value=True)),
+        ):
+            scan1 = self.client.get("/api/scan", headers={"Authorization": "Bearer test-cron-secret"})
+            self.assertEqual(scan1.status_code, 200)
+            sent1 = scan1.json()["alerts_sent"]
+            self.assertEqual(len(sent1), 1)
+            self.assertEqual(sent1[0]["symbol"], "DERIV:JUMP_75_INDEX")
+
+            # Same symbol+direction 10m later -> blocked by 30m cooldown
+            fake_payload_next = dict(fake_payload)
+            fake_payload_next["actionable"] = [dict(fake_payload["actionable"][1], closed_bar_ts=now_bar + 600)]
+            scan2 = None
+            with patch.object(cloud_main, "run_once_async", new=AsyncMock(return_value=fake_payload_next)):
+                scan2 = self.client.get("/api/scan", headers={"Authorization": "Bearer test-cron-secret"})
+            self.assertEqual(scan2.status_code, 200)
+            self.assertEqual(scan2.json()["alerts_sent"], [])
 
 
 if __name__ == "__main__":
