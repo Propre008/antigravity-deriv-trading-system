@@ -472,6 +472,8 @@ async def api_antigravity_signal(
             f"⚙️ <i>{html.escape(str(r.get('kumo_state')))} • ADX {r.get('adx')} • RSI 1h {r.get('rsi_1h')} • R:R {r.get('rr_struct')}</i>"
         )
         note_prefix = "\n\n💬 <b>Contrôle TradingView :</b> <i>"
+
+    if comment.strip():
         note_suffix = "</i>\n"
         max_escaped = max(0, 1024 - len(base_caption) - len(note_prefix) - len(note_suffix))
         raw_c = comment.strip()
