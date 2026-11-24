@@ -19,20 +19,43 @@ from app.storage import CloudStateStore
 from scripts.journal import fmt_num, fmt_signed
 from scripts.scan_14_deriv import (
     fetch_all_market_data,
+    get_mt5_asset_meta,
     load_verified_deriv_watchlist,
     prepare_chart_bundle,
     run_once_async,
 )
 
-app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.8.0")
+app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.8.1")
 store = CloudStateStore()
 
 SYMBOL_ALIASES = {
     "V10": "R_10",
+    "V10_2S": "R_10",
+    "V102S": "R_10",
+    "V10_1S": "1HZ10V",
+    "V101S": "1HZ10V",
+    "V15": "1HZ15V",
+    "V15_1S": "1HZ15V",
+    "V151S": "1HZ15V",
     "V25": "R_25",
+    "V25_2S": "R_25",
+    "V252S": "R_25",
+    "V30": "1HZ30V",
+    "V30_1S": "1HZ30V",
+    "V301S": "1HZ30V",
     "V50": "R_50",
+    "V50_2S": "R_50",
+    "V502S": "R_50",
+    "V50_1S": "1HZ50V",
+    "V501S": "1HZ50V",
     "V75": "R_75",
+    "V75_2S": "R_75",
+    "V752S": "R_75",
+    "V75_1S": "1HZ75V",
+    "V751S": "1HZ75V",
     "V100": "R_100",
+    "V100_2S": "R_100",
+    "V1002S": "R_100",
     "STEP": "STEP_INDEX",
     "J10": "JD10",
     "J75": "JD75",
@@ -165,13 +188,37 @@ def _compute_max_entry_limit(row: dict[str, Any]) -> str | None:
     return f"{limit_p:.{prec}f}"
 
 
+def _format_mt5_identity(row: dict[str, Any]) -> tuple[str, str]:
+    """Return `(badge_tag, mt5_line)` so 2s vs 1s indices (e.g. V75 2s vs V75 1s) are never confused on MT5."""
+    mt5 = get_mt5_asset_meta(row)
+    mt5_name = html.escape(str(row.get("mt5_name") or mt5["mt5_name"] or row.get("name", "")))
+    code = html.escape(str(row.get("deriv_code", "")))
+    tick_badge = str(row.get("tick_badge") or mt5["tick_badge"] or "").strip()
+    twin_warn = str(row.get("twin_warning") or mt5["twin_warning"] or "").strip()
+    badge_tag = f"[{tick_badge}]" if tick_badge else ""
+    if "PAS" in twin_warn:
+        mt5_line = (
+            f"• 🏷️ <b>MT5 :</b> <code>{mt5_name}</code> "
+            f"<b>({html.escape(twin_warn)})</b> [<code>{code}</code>]\n"
+        )
+    elif twin_warn:
+        mt5_line = (
+            f"• 🏷️ <b>MT5 :</b> <code>{mt5_name}</code> "
+            f"<i>({html.escape(twin_warn)})</i> [<code>{code}</code>]\n"
+        )
+    else:
+        mt5_line = f"• 🏷️ <b>MT5 :</b> <code>{mt5_name}</code> [<code>{code}</code>]\n"
+    return badge_tag, mt5_line
+
+
 def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     raw_status = str(row.get("status", "A+_BUY"))
     tier = html.escape(raw_status)
     is_buy = "SELL" not in raw_status and str(row.get("bias", "BUY")) != "SELL"
     side_header = "🟢 <b>ACHAT (BUY)" if is_buy else "🔴 <b>VENTE (SELL)"
     name = html.escape(str(row.get("name", "")))
-    code = html.escape(str(row.get("deriv_code", "")))
+    badge_tag, mt5_line = _format_mt5_identity(row)
+    badge_sp = f" {html.escape(badge_tag)}" if badge_tag else ""
     bar_utc = html.escape(str(row.get("closed_bar_utc", "N/D")))
     ext = row.get("extension_atr")
     ext_txt = f"{ext:+.2f} ATR" if ext is not None else "0.00 ATR"
@@ -206,9 +253,10 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     runner_line = _format_runner_line(row)
 
     msg = (
-        f"{side_header} — {name} (<code>{code}</code>)</b>\n"
+        f"{side_header} — {name}{badge_sp}</b>\n"
         f"🏆 <b>Signal : {tier} ({row.get('score', 0)}/100)</b> • <code>5m</code> ({bar_utc})\n\n"
-        f"📋 <b>ORDRES MT5 (1 tap sur un prix pour copier) :</b>\n"
+        f"📋 <b>ORDRES MT5 (1 tap pour copier) :</b>\n"
+        f"{mt5_line}"
         f"{lot_line}"
         f"• 🎯 <b>Entrée :</b> <code>{row.get('entry_est')}</code> <i>(Live : {row.get('live_price')}, {ext_txt})</i>\n"
         f"{limit_line}"
@@ -220,7 +268,7 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         f"⚙️ <i>{trig} • {kumo} • ADX {row.get('adx')} • RSI 1h {row.get('rsi_1h')} • R:R {row.get('rr_struct')}</i>"
     )
     markup = {
-        "inline_keyboard": [[{"text": f"📈 Ouvrir {row.get('deriv_code')} sur TradingView", "url": tv_chart_url(row["symbol"])}]]
+        "inline_keyboard": [[{"text": f"📈 Ouvrir {row.get('deriv_code')}{badge_sp} sur TradingView", "url": tv_chart_url(row["symbol"])}]]
     }
     return msg, markup
 
@@ -246,6 +294,8 @@ def _format_radar_summary(payload: dict[str, Any], header_label: str = "RADAR CL
         st = str(r.get("status", "NO-TRADE"))
         em = emoji_map.get(st, "⚪")
         code = html.escape(str(r.get("deriv_code", "")))
+        tb = str(r.get("tick_badge") or get_mt5_asset_meta(r).get("tick_badge") or "")
+        tb_txt = f" [{html.escape(tb)}]" if tb else ""
         adx = f"{r['adx']:.1f}" if r.get("adx") is not None else "N/D"
         rsi = f"{r['rsi_1h']:.0f}" if r.get("rsi_1h") is not None else "N/D"
         rr = f"{r['rr_struct']:.1f}" if r.get("rr_struct") is not None else "N/D"
@@ -253,7 +303,7 @@ def _format_radar_summary(payload: dict[str, Any], header_label: str = "RADAR CL
         live_p = r.get("live_price") if r.get("live_price") is not None else "N/D"
         closed_p = r.get("closed_price") if r.get("closed_price") is not None else "N/D"
         lines.append(
-            f"{em} <b>{st}</b> <code>{code}</code> ({r.get('score')}) | Live <code>{live_p}</code> (Fermé <code>{closed_p}</code>) | ADX {adx} | RSI1h {rsi} | R:R {rr}"
+            f"{em} <b>{st}</b> <code>{code}</code>{tb_txt} ({r.get('score')}) | Live <code>{live_p}</code> (Fermé <code>{closed_p}</code>) | ADX {adx} | RSI1h {rsi} | R:R {rr}"
         )
         if st in ("A+_BUY", "A+_SELL", "B+_BUY", "B+_SELL", "PULLBACK") and note:
             lines.append(f"   ↳ <i>{note}</i>")
@@ -308,7 +358,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "service": "antigravity-deriv-sniper",
-        "version": "v2.8-cloud",
+        "version": "v2.8.1-cloud",
         "blob_configured": store.has_blob,
     }
 
@@ -403,11 +453,20 @@ async def api_antigravity_signal(
 
         lot_info = compute_lot_risk(item, float(entry), float(sl))
         r.update(lot_info)
+        sugg_l = lot_info.get("suggested_lot_2usd")
+        est_r = lot_info.get("est_risk_at_suggested_lot")
+        r["pre_stage_watch"] = ""
+        if sugg_l is not None and est_r is not None:
+            r["note"] = f"Niveaux verrouilles ({r.get('status')}) | Lot $2: {sugg_l} (~${est_r:.2f})"
+        else:
+            r["note"] = f"Niveaux verrouilles ({r.get('status')})"
 
     png_bytes = render_chart_png(bundle)
 
     is_buy = "SELL" not in str(r.get("status", "")) and str(r.get("bias", "BUY")) != "SELL"
     side_word = "🟢 ACHAT (BUY)" if is_buy else "🔴 VENTE (SELL)"
+    badge_tag, mt5_line = _format_mt5_identity(r)
+    badge_sp = f" {html.escape(badge_tag)}" if badge_tag else ""
     lot_sugg = r.get("suggested_lot_2usd")
     est_risk = r.get("est_risk_at_suggested_lot")
     lot_line = (
@@ -428,7 +487,8 @@ async def api_antigravity_signal(
         base_caption = (
             f"🧠 <b>NOTIFICATION DIRECTE D'ANTIGRAVITY (DU CHAT)</b>\n"
             f"⛔ <b>SIGNAL ANNULÉ — NE PAS PRENDRE SUR MT5</b>\n\n"
-            f"📌 <b>{html.escape(str(r['name']))}</b> (<code>{html.escape(str(r['deriv_code']))}</code>)\n"
+            f"📌 <b>{html.escape(str(r['name']))}{badge_sp}</b>\n"
+            f"{mt5_line}"
             f"• <b>Prix au signal :</b> <code>{r.get('entry_est')}</code> <i>(Live : {r.get('live_price')})</i>\n"
             f"• <b>Moteur :</b> {html.escape(str(r.get('kumo_state')))} | ADX <code>{r.get('adx')}</code> | RSI 1h <code>{r.get('rsi_1h')}</code>"
         )
@@ -437,9 +497,10 @@ async def api_antigravity_signal(
         base_caption = (
             f"🧠 <b>NOTIFICATION DIRECTE D'ANTIGRAVITY (DU CHAT)</b>\n"
             f"🛰️ <b>1/2 — SIGNAL DÉTECTÉ (PRÉPARE MT5, VÉRIF EN COURS...)</b>\n\n"
-            f"<b>{side_word} — {html.escape(str(r['name']))} (<code>{html.escape(str(r['deriv_code']))}</code>)</b>\n"
+            f"<b>{side_word} — {html.escape(str(r['name']))}{badge_sp}</b>\n"
             f"🏆 <b>{html.escape(str(r['status']))} ({r['score']}/100)</b> • <code>5m</code> ({html.escape(str(r.get('closed_bar_utc', 'N/D')))})\n\n"
             f"📋 <b>ORDRES MT5 À PRÉPARER :</b>\n"
+            f"{mt5_line}"
             f"{lot_line}"
             f"• 🎯 <b>Entrée :</b> <code>{r.get('entry_est')}</code> <i>(Live : {r.get('live_price')})</i>\n"
             f"{limit_line}"
@@ -459,9 +520,10 @@ async def api_antigravity_signal(
         base_caption = (
             f"🧠 <b>NOTIFICATION DIRECTE D'ANTIGRAVITY (DU CHAT)</b>\n"
             f"{v_header}\n\n"
-            f"<b>{side_word} — {html.escape(str(r['name']))} (<code>{html.escape(str(r['deriv_code']))}</code>)</b>\n"
+            f"<b>{side_word} — {html.escape(str(r['name']))}{badge_sp}</b>\n"
             f"🏆 <b>{html.escape(str(r['status']))} ({r['score']}/100)</b>\n\n"
-            f"📋 <b>ORDRES MT5 (1 tap sur un prix pour copier) :</b>\n"
+            f"📋 <b>ORDRES MT5 (1 tap pour copier) :</b>\n"
+            f"{mt5_line}"
             f"{lot_line}"
             f"• 🎯 <b>Entrée :</b> <code>{r.get('entry_est')}</code> <i>(Live : {r.get('live_price')})</i>\n"
             f"{limit_line}"
@@ -650,8 +712,11 @@ def _format_chart_card(r: dict[str, Any], title_prefix: str = "📊") -> tuple[s
         if min_risk is not None and lot_sugg is not None
         else ""
     )
+    badge_tag, mt5_line = _format_mt5_identity(r)
+    badge_sp = f" {html.escape(badge_tag)}" if badge_tag else ""
     msg = (
-        f"{html.escape(title_prefix)} <b>{html.escape(str(r['name']))}</b> (<code>{html.escape(str(r['deriv_code']))}</code>)\n"
+        f"{html.escape(title_prefix)} <b>{html.escape(str(r['name']))}{badge_sp}</b>\n"
+        f"{mt5_line}"
         f"• <b>Statut :</b> <b>{html.escape(str(r['status']))}</b> ({r['score']}/100)\n"
         f"• <b>Prix Live :</b> <code>{r.get('live_price')}</code> | <b>Fermé ({html.escape(str(r.get('closed_bar_utc', 'N/D')))}):</b> <code>{r.get('closed_price')}</code>\n"
         f"• <b>Nuage :</b> {html.escape(str(r.get('kumo_state')))} | Tenkan <code>{r.get('tenkan')}</code> | Kijun <code>{r.get('kijun')}</code>\n"
@@ -660,7 +725,7 @@ def _format_chart_card(r: dict[str, Any], title_prefix: str = "📊") -> tuple[s
         f"{risk_txt}"
         f"• <b>Diagnostic :</b> <i>{html.escape(str(r.get('pre_stage_watch') or r.get('note') or ''))}</i>"
     )
-    markup = {"inline_keyboard": [[{"text": f"📈 Ouvrir {r['deriv_code']} sur TradingView", "url": tv_chart_url(r["symbol"])}]]}
+    markup = {"inline_keyboard": [[{"text": f"📈 Ouvrir {r['deriv_code']}{badge_sp} sur TradingView", "url": tv_chart_url(r["symbol"])}]]}
     return msg[:1024], markup
 
 
@@ -702,11 +767,13 @@ async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tup
             note = html.escape(str(r.get("pre_stage_watch") or r.get("note") or ""))
             live_p = r.get("live_price") if r.get("live_price") is not None else "N/D"
             closed_p = r.get("closed_price") if r.get("closed_price") is not None else "N/D"
+            tb = str(r.get("tick_badge") or get_mt5_asset_meta(r).get("tick_badge") or "")
+            tb_txt = f" [{html.escape(tb)}]" if tb else ""
             lines.append(
-                f"• <b>{r['status']}</b> <code>{html.escape(r['deriv_code'])}</code> ({r['score']}) | Live <code>{live_p}</code> (Fermé <code>{closed_p}</code>) | ADX {r.get('adx')} | RSI1h {fmt_num(r.get('rsi_1h'), 0)} | R:R {fmt_num(r.get('rr_struct'), 1)}\n  ↳ <i>{note}</i>"
+                f"• <b>{r['status']}</b> <code>{html.escape(r['deriv_code'])}</code>{tb_txt} ({r['score']}) | Live <code>{live_p}</code> (Fermé <code>{closed_p}</code>) | ADX {r.get('adx')} | RSI1h {fmt_num(r.get('rsi_1h'), 0)} | R:R {fmt_num(r.get('rr_struct'), 1)}\n  ↳ <i>{note}</i>"
             )
             if len(buttons) < 3:
-                buttons.append([{"text": f"📈 TradingView : {r['deriv_code']}", "url": tv_chart_url(r["symbol"])}])
+                buttons.append([{"text": f"📈 TradingView : {r['deriv_code']}{tb_txt}", "url": tv_chart_url(r["symbol"])}])
         return "\n".join(lines), {"inline_keyboard": buttons}
 
     if cmd == "/chart":
@@ -770,7 +837,12 @@ async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tup
             return f"❌ Erreur <code>/close</code> : {html.escape(str(exc))}", None
 
     # Default /help
-    codes = ", ".join(f"<code>{html.escape(i['deriv_code'])}</code>" for i in watchlist)
+    code_items = []
+    for i in watchlist:
+        tb = get_mt5_asset_meta(i).get("tick_badge", "")
+        tag = f" [{tb}]" if tb else ""
+        code_items.append(f"<code>{html.escape(i['deriv_code'])}</code>{html.escape(tag)}")
+    codes = ", ".join(code_items)
     help_msg = (
         "🎓 <b>Guide École de Trading &amp; Commandes</b>\n\n"
         "• <b>ABOVE / BELOW KUMO</b> : hors du brouillard Ichimoku (seul endroit autorisé)\n"
@@ -924,9 +996,10 @@ async function loadLive() {
       const tr = document.createElement('tr');
       const sltp = r.sl_est ? `${r.sl_est} → ${r.tp1_est}` : 'N/D';
       const note = r.pre_stage_watch || r.note || '';
+      const tb = r.tick_badge ? `<span class="badge ${r.tick_badge === '2s' ? 'pb' : (r.tick_badge === '1s' ? 'bp' : 'nt')}" style="margin-left:6px">${r.tick_badge}</span>` : '';
       tr.innerHTML = `
         <td><span class="${badgeClass(r.status)}">${r.status} (${r.score})</span></td>
-        <td><b>${r.name}</b><br><small style="color:#8fa3bf">${r.deriv_code}</small></td>
+        <td><b>${r.name}</b>${tb}<br><small style="color:#8fa3bf">${r.deriv_code}</small></td>
         <td><b>${r.live_price ?? 'N/D'}</b><br><small style="color:#8fa3bf">Fermé: ${r.closed_price ?? 'N/D'}</small></td>
         <td>${r.kumo_state ?? 'N/D'}</td>
         <td>${r.adx != null ? r.adx.toFixed(1) : 'N/D'}</td>

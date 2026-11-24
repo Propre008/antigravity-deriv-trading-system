@@ -491,6 +491,82 @@ class TestCloudApi(unittest.TestCase):
             self.assertIn("<code>78.82</code>", lock_caption)
             self.assertIn("<code>80.32</code>", lock_caption)
             self.assertIn("Zone Runner", lock_caption)
+            self.assertIn("[2s]", lock_caption)
+            self.assertIn("2s STANDARD", lock_caption)
+
+    def test_v281_mt5_2s_vs_1s_badges_and_ascii_png(self) -> None:
+        from app.chart_renderer import _ascii_safe
+        from scripts.scan_14_deriv import get_mt5_asset_meta, load_verified_deriv_watchlist
+
+        wl = load_verified_deriv_watchlist()
+        v75_2s = cloud_main._resolve_watchlist_item("V75_2S", wl)
+        v75_1s = cloud_main._resolve_watchlist_item("V75_1S", wl)
+        self.assertIsNotNone(v75_2s)
+        self.assertIsNotNone(v75_1s)
+        self.assertEqual(v75_2s["deriv_code"], "R_75")
+        self.assertEqual(v75_1s["deriv_code"], "1HZ75V")
+
+        meta_2s = get_mt5_asset_meta(v75_2s)
+        meta_1s = get_mt5_asset_meta(v75_1s)
+        self.assertEqual(meta_2s["tick_badge"], "2s")
+        self.assertIn("PAS le (1s)", meta_2s["twin_warning"])
+        self.assertEqual(meta_1s["tick_badge"], "1s")
+        self.assertIn("PAS le 2s", meta_1s["twin_warning"])
+
+        row_2s = {
+            "name": "Volatility 75 Index",
+            "deriv_code": "R_75",
+            "symbol": "DERIV:VOLATILITY_75_INDEX",
+            "status": "A+_BUY",
+            "bias": "BUY",
+            "score": 92,
+            "entry_est": 45483.81,
+            "sl_est": 45234.82,
+            "tp1_est": 45981.78,
+            "tp2_est": 46106.27,
+            "atr15": 110.0,
+            "precision": 2,
+        }
+        row_1s = {
+            "name": "Volatility 75 (1s) Index",
+            "deriv_code": "1HZ75V",
+            "symbol": "DERIV:VOLATILITY_75_1S_INDEX",
+            "status": "A+_SELL",
+            "bias": "SELL",
+            "score": 90,
+            "entry_est": 3520.33,
+            "sl_est": 3542.00,
+            "tp1_est": 3476.99,
+            "tp2_est": 3466.15,
+            "atr15": 12.0,
+            "precision": 2,
+        }
+        msg_2s, _ = cloud_main._format_signal_ticket(row_2s)
+        msg_1s, _ = cloud_main._format_signal_ticket(row_1s)
+        self.assertIn("Volatility 75 Index [2s]", msg_2s)
+        self.assertIn("<code>Volatility 75 Index</code>", msg_2s)
+        self.assertIn("2s STANDARD — PAS le (1s) !", msg_2s)
+        self.assertIn("Volatility 75 (1s) Index [1s]", msg_1s)
+        self.assertIn("<code>Volatility 75 (1s) Index</code>", msg_1s)
+        self.assertIn("1s — PAS le 2s !", msg_1s)
+
+        clean = _ascii_safe("Fermé • Mémoire 50h — ≥ 2.0 ≈ 100%")
+        self.assertTrue(clean.isascii())
+        self.assertEqual(clean, "Ferme | Memoire 50h - >= 2.0 ~ 100%")
+
+        bars = _sample_bars(80)
+        png_1s = render_chart_png(
+            {
+                "analysis": dict(row_1s, tick_badge="1s", closed_bar_utc="12:00 UTC", closed_price=3520.33, live_price=3519.50, note="Fermé • test ≥ 2"),
+                "bars": [dict(b, is_live=(i == len(bars) - 1)) for i, b in enumerate(bars)],
+                "tenkan": [],
+                "kijun": [],
+                "span_a": [],
+                "span_b": [],
+                "zones": {},
+            }
+        )
+        self.assertTrue(png_1s.startswith(b"\x89PNG\r\n\x1a\n"))
 
 
 if __name__ == "__main__":

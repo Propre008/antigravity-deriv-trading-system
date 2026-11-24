@@ -71,6 +71,49 @@ _FALLBACK_SPECS_BY_CODE = {
     for item in FALLBACK_WATCHLIST
 }
 
+_TWO_SEC_TWINS = {"R_10", "R_25", "R_50", "R_75", "R_100"}
+_ONE_SEC_TWINS = {"1HZ10V", "1HZ25V", "1HZ50V", "1HZ75V", "1HZ100V"}
+_ONE_SEC_ONLY = {"1HZ15V", "1HZ30V", "1HZ90V"}
+
+
+def get_mt5_asset_meta(meta: dict[str, Any]) -> dict[str, str]:
+    """Return exact Deriv MT5 symbol name, explicit tick-speed badge ([2s]/[1s]), and twin warning."""
+    code = str(meta.get("deriv_code", "")).upper().strip()
+    name = str(meta.get("name", code)).strip()
+    symbol = str(meta.get("symbol", "")).upper().strip()
+
+    if code in _TWO_SEC_TWINS or (symbol.startswith("DERIV:VOLATILITY_") and "_1S_" not in symbol):
+        return {
+            "mt5_name": name,
+            "tick_badge": "2s",
+            "twin_warning": "2s STANDARD — PAS le (1s) !",
+        }
+    if code in _ONE_SEC_TWINS or (code.startswith("1HZ") and code not in _ONE_SEC_ONLY):
+        return {
+            "mt5_name": name,
+            "tick_badge": "1s",
+            "twin_warning": "1s — PAS le 2s !",
+        }
+    if code in _ONE_SEC_ONLY or "_1S_" in symbol or "(1S)" in name.upper():
+        return {
+            "mt5_name": name,
+            "tick_badge": "1s",
+            "twin_warning": "1s",
+        }
+    if code == "STEP_INDEX" or "STEP" in symbol:
+        return {
+            "mt5_name": name or "Step Index",
+            "tick_badge": "STEP",
+            "twin_warning": "Step 0.1",
+        }
+    if code.startswith("JD") or "JUMP" in symbol:
+        return {
+            "mt5_name": name,
+            "tick_badge": "JUMP",
+            "twin_warning": "Jump Index",
+        }
+    return {"mt5_name": name, "tick_badge": "", "twin_warning": ""}
+
 
 def compute_lot_risk(
     meta: dict[str, Any],
@@ -776,10 +819,14 @@ def _analyze_with_context(
     bars_60m: list[dict[str, float]],
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Evaluate closed 5m + 1h bars and optionally return internal series context for chart rendering."""
+    mt5_meta = get_mt5_asset_meta(meta)
     if len(bars_5m) < 90 or len(bars_60m) < 12:
         empty_result = {
             "rank": meta.get("rank"),
             "name": meta["name"],
+            "mt5_name": mt5_meta["mt5_name"],
+            "tick_badge": mt5_meta["tick_badge"],
+            "twin_warning": mt5_meta["twin_warning"],
             "symbol": meta["symbol"],
             "deriv_code": meta["deriv_code"],
             "status": "NO-TRADE",
@@ -898,6 +945,9 @@ def _analyze_with_context(
     analysis = {
         "rank": meta.get("rank"),
         "name": meta["name"],
+        "mt5_name": mt5_meta["mt5_name"],
+        "tick_badge": mt5_meta["tick_badge"],
+        "twin_warning": mt5_meta["twin_warning"],
         "symbol": meta["symbol"],
         "deriv_code": meta["deriv_code"],
         "status": status,
@@ -1042,7 +1092,7 @@ async def run_once_async(
     watches = [r for r in results if r["status"] == "WATCH"]
 
     payload: dict[str, Any] = {
-        "scanner_version": "v2.7",
+        "scanner_version": "v2.8.1",
         "scan_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "elapsed_s": elapsed,
         "symbols_fetched": sum(1 for item in watchlist if (item["symbol"], "5") in raw_data),

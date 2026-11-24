@@ -77,6 +77,61 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont | ImageFont
         return ImageFont.load_default()
 
 
+_ASCII_REPLACEMENTS = str.maketrans(
+    {
+        "é": "e",
+        "è": "e",
+        "ê": "e",
+        "ë": "e",
+        "à": "a",
+        "â": "a",
+        "ä": "a",
+        "ù": "u",
+        "û": "u",
+        "ü": "u",
+        "î": "i",
+        "ï": "i",
+        "ô": "o",
+        "ö": "o",
+        "ç": "c",
+        "É": "E",
+        "È": "E",
+        "Ê": "E",
+        "À": "A",
+        "Ç": "C",
+        "•": "|",
+        "·": "|",
+        "—": "-",
+        "–": "-",
+        "≈": "~",
+        "≥": ">=",
+        "≤": "<=",
+        "→": "->",
+        "…": "...",
+        "’": "'",
+        "‘": "'",
+        "“": '"',
+        "”": '"',
+    }
+)
+
+
+def _ascii_safe(text: str) -> str:
+    """Keep PNG text 100% ASCII so Pillow's Linux fallback font never draws tofu boxes."""
+    return str(text).translate(_ASCII_REPLACEMENTS).encode("ascii", "ignore").decode("ascii")
+
+
+def _tick_badge_style(tick_badge: str) -> tuple[str, tuple[int, int, int, int], tuple[int, int, int, int]] | None:
+    tb = tick_badge.upper().strip()
+    if tb == "2S":
+        return "2s STANDARD", (255, 179, 0, 255), (26, 16, 4, 255)
+    if tb == "1S":
+        return "1s RAPIDE", (124, 77, 255, 255), (245, 248, 255, 255)
+    if tb in ("JUMP", "STEP"):
+        return tb, (58, 74, 98, 255), (232, 240, 252, 255)
+    return None
+
+
 def _fmt_price(val: float | None, prec: int) -> str:
     if val is None:
         return "N/D"
@@ -169,13 +224,25 @@ def _draw_price_tag(
     occupied_y: list[float],
 ) -> None:
     plot_right = IMG_W - MARGIN_R
-    y_clamped = max(MARGIN_T + 10, min(IMG_H - MARGIN_B - 10, y))
-    for prev_y in occupied_y:
-        if abs(y_clamped - prev_y) < 19:
-            y_clamped = min(IMG_H - MARGIN_B - 10, prev_y + 19)
+    y_min = MARGIN_T + 10
+    y_max = IMG_H - MARGIN_B - 10
+    y_clamped = max(y_min, min(y_max, y))
+    for _ in range(12):
+        conflict = next((p for p in occupied_y if abs(y_clamped - p) < 19), None)
+        if conflict is None:
+            break
+        candidate_down = conflict + 19
+        candidate_up = conflict - 19
+        if candidate_down <= y_max and all(abs(candidate_down - p) >= 19 for p in occupied_y):
+            y_clamped = candidate_down
+            break
+        if candidate_up >= y_min and all(abs(candidate_up - p) >= 19 for p in occupied_y):
+            y_clamped = candidate_up
+            break
+        y_clamped = min(y_max, candidate_down) if candidate_down <= y_max else max(y_min, candidate_up)
     occupied_y.append(y_clamped)
     draw.rounded_rectangle([plot_right + 4, y_clamped - 9, IMG_W - 6, y_clamped + 9], radius=4, fill=bg)
-    draw.text((plot_right + 9, y_clamped - 7), text, fill=fg, font=font)
+    draw.text((plot_right + 9, y_clamped - 7), _ascii_safe(text), fill=fg, font=font)
 
 
 def render_chart_png(bundle: dict[str, Any]) -> bytes:
@@ -199,21 +266,34 @@ def render_chart_png(bundle: dict[str, Any]) -> bytes:
     draw.rectangle([0, 0, IMG_W, MARGIN_T - 6], fill=HEADER_BG)
     draw.line([(0, MARGIN_T - 6), (IMG_W, MARGIN_T - 6)], fill=BORDER_COLOR, width=1)
 
-    name = str(analysis.get("name", analysis.get("symbol", "DERIV")))
-    code = str(analysis.get("deriv_code", ""))
-    status = str(analysis.get("status", "NO-TRADE"))
+    name = _ascii_safe(str(analysis.get("mt5_name") or analysis.get("name") or analysis.get("symbol") or "DERIV"))
+    code = _ascii_safe(str(analysis.get("deriv_code", "")))
+    tick_badge = _ascii_safe(str(analysis.get("tick_badge", "")))
+    if not tick_badge:
+        code_u = code.upper()
+        if code_u in ("R_10", "R_25", "R_50", "R_75", "R_100"):
+            tick_badge = "2s"
+        elif code_u.startswith("1HZ") or "(1S)" in name.upper():
+            tick_badge = "1s"
+        elif code_u.startswith("JD"):
+            tick_badge = "JUMP"
+        elif code_u == "STEP_INDEX":
+            tick_badge = "STEP"
+
+    status = _ascii_safe(str(analysis.get("status", "NO-TRADE")))
     score = analysis.get("score", 0)
     live_p = analysis.get("live_price")
     closed_p = analysis.get("closed_price")
-    bar_utc = analysis.get("closed_bar_utc", "N/D")
+    bar_utc = _ascii_safe(str(analysis.get("closed_bar_utc", "N/D")))
 
-    draw.text((MARGIN_L, 10), f"{name} ({code}) • 5m", fill=TEXT_MAIN, font=font_title)
+    title_badge = f" [{tick_badge}]" if tick_badge else ""
+    draw.text((MARGIN_L, 10), f"{name}{title_badge} ({code}) | 5m", fill=TEXT_MAIN, font=font_title)
     sub_line = (
-        f"Live: {_fmt_price(live_p, prec)}   |   Fermé ({bar_utc}): {_fmt_price(closed_p, prec)}   |   "
+        f"Live: {_fmt_price(live_p, prec)}   |   Cloture ({bar_utc}): {_fmt_price(closed_p, prec)}   |   "
         f"ADX: {analysis.get('adx', 'N/D')}   |   RSI 1h: {analysis.get('rsi_1h', 'N/D')}   |   "
         f"R:R: {analysis.get('rr_struct', 'N/D')}"
     )
-    draw.text((MARGIN_L, 38), sub_line, fill=TEXT_MUTED, font=font_sub)
+    draw.text((MARGIN_L, 38), _ascii_safe(sub_line), fill=TEXT_MUTED, font=font_sub)
 
     badge_bg, badge_fg = _status_badge_style(status)
     badge_txt = f"{status} ({score}/100)"
@@ -221,6 +301,14 @@ def render_chart_png(bundle: dict[str, Any]) -> bytes:
     bx0 = bx1 - (len(badge_txt) * 8 + 24)
     draw.rounded_rectangle([bx0, 14, bx1, 44], radius=7, fill=badge_bg)
     draw.text((bx0 + 12, 21), badge_txt, fill=badge_fg, font=font_badge)
+
+    tick_pill = _tick_badge_style(tick_badge)
+    if tick_pill is not None:
+        t_txt, t_bg, t_fg = tick_pill
+        tx1 = bx0 - 10
+        tx0 = tx1 - (len(t_txt) * 8 + 20)
+        draw.rounded_rectangle([tx0, 14, tx1, 44], radius=7, fill=t_bg)
+        draw.text((tx0 + 10, 21), t_txt, fill=t_fg, font=font_badge)
 
     if not bars:
         draw.text((MARGIN_L + 40, IMG_H // 2 - 12), "Donnees insuffisantes (N/D) pour afficher le graphique.", fill=TEXT_MUTED, font=font_title)
@@ -374,11 +462,13 @@ def render_chart_png(bundle: dict[str, Any]) -> bytes:
             _draw_price_tag(draw, price_y(float(closed_p)), f"CLS {_fmt_price(float(closed_p), prec)}", (60, 74, 96, 255), TEXT_MAIN, font_xs, occupied_y)
 
     # Compact HUD card top-left (inside chart, transparent-dark backdrop)
-    note_txt = str(analysis.get("pre_stage_watch") or analysis.get("note") or "")
+    note_txt = _ascii_safe(str(analysis.get("pre_stage_watch") or analysis.get("note") or ""))
     ext = analysis.get("extension_atr")
     ext_txt = f"{ext:+.2f} ATR" if ext is not None else "N/D"
     hud_lines = [
-        f"Nuage: {analysis.get('kumo_state', 'N/D')} | Trigger: {analysis.get('trigger_kind', 'N/D')} | Tenkan/Kijun: {_fmt_price(analysis.get('tenkan'), prec)} / {_fmt_price(analysis.get('kijun'), prec)}",
+        _ascii_safe(
+            f"Nuage: {analysis.get('kumo_state', 'N/D')} | Trigger: {analysis.get('trigger_kind', 'N/D')} | Tenkan/Kijun: {_fmt_price(analysis.get('tenkan'), prec)} / {_fmt_price(analysis.get('kijun'), prec)}"
+        ),
         f"Ext: {ext_txt} | BULL FVG: bleu | BEAR FVG: violet",
         f"Info: {note_txt[:84]}",
     ]
@@ -390,7 +480,7 @@ def render_chart_png(bundle: dict[str, Any]) -> bytes:
     # Footer watermark
     draw.text(
         (MARGIN_L, IMG_H - 22),
-        "Antigravity Deriv Sniper v2.8 • Memoire 50h SMC + 10j 1h FVG + Ichimoku • Prop-Firm 10$ (1R = 2$)",
+        "Antigravity Deriv Sniper v2.8.1 | Memoire 50h SMC + 10j 1h FVG + Ichimoku | Prop-Firm 10$ (1R = 2$)",
         fill=TEXT_MUTED,
         font=font_xs,
     )
