@@ -207,6 +207,51 @@ default_basket:
       est_min_margin_usd: 0.02
       profile: "100% vol + ~3 jumps/hr (~30x normal vol)"
 
+    - rank: 15
+      name: "Volatility 150 (1s) Index"
+      symbol: "DERIV:VOLATILITY_150_1S_INDEX"
+      deriv_code: "1HZ150V"
+      tv_search: "Volatility 150 (1s) Index"
+      verified: true
+      batch: 3
+      min_lot: 1
+      max_lot: 50
+      contract_size: 1
+      max_leverage: 500
+      margin_req_pct: 0.20
+      est_min_margin_usd: 0.09
+      profile: "150% constant vol, 1 tick/1s (0.13% spread)"
+
+    - rank: 16
+      name: "Volatility 5 (1s) Index"
+      symbol: "DERIV:VOLATILITY_5_1S_INDEX"
+      deriv_code: "1HZ5V"
+      tv_search: "Volatility 5 (1s) Index"
+      verified: true
+      batch: 3
+      min_lot: 0.05
+      max_lot: 150
+      contract_size: 1
+      max_leverage: 6000
+      margin_req_pct: 0.02
+      est_min_margin_usd: 0.79
+      profile: "5% constant vol, 1 tick/1s (tight 0.00% spread)"
+
+    - rank: 17
+      name: "Volatility 250 (1s) Index"
+      symbol: "DERIV:VOLATILITY_250_1S_INDEX"
+      deriv_code: "1HZ250V"
+      tv_search: "Volatility 250 (1s) Index"
+      verified: true
+      batch: 3
+      min_lot: 10
+      max_lot: 50
+      contract_size: 1
+      max_leverage: 250
+      margin_req_pct: 0.40
+      est_min_margin_usd: 0.01
+      profile: "250% constant vol, 1 tick/1s (high 0.84% spread, max 50 lots)"
+
   indices_commodities_crypto:
     - symbol: "OANDA:XAUUSD"
       verified: false

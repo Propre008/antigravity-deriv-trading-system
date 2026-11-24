@@ -568,6 +568,67 @@ class TestCloudApi(unittest.TestCase):
         )
         self.assertTrue(png_1s.startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_v282_17_indices_new_1s_and_max_lot_cap(self) -> None:
+        from scripts.scan_14_deriv import _precision_for, compute_lot_risk, get_mt5_asset_meta, load_verified_deriv_watchlist
+
+        wl = load_verified_deriv_watchlist()
+        self.assertEqual(len(wl), 17)
+        codes = {i["deriv_code"] for i in wl}
+        self.assertTrue({"1HZ5V", "1HZ150V", "1HZ250V"}.issubset(codes))
+
+        v5 = cloud_main._resolve_watchlist_item("V5_1S", wl)
+        v150 = cloud_main._resolve_watchlist_item("V150", wl)
+        v250 = cloud_main._resolve_watchlist_item("V250_1S", wl)
+        self.assertEqual(v5["deriv_code"], "1HZ5V")
+        self.assertEqual(v150["deriv_code"], "1HZ150V")
+        self.assertEqual(v250["deriv_code"], "1HZ250V")
+
+        self.assertEqual(get_mt5_asset_meta(v5)["tick_badge"], "1s")
+        self.assertIn("PAS le 2s", get_mt5_asset_meta(v5)["twin_warning"])
+        self.assertEqual(get_mt5_asset_meta(v150)["tick_badge"], "1s")
+        self.assertEqual(get_mt5_asset_meta(v250)["tick_badge"], "1s")
+
+        # 1HZ250V has MT5 vol-limit 50 lots even though $2 / 0.005 = 400 lots
+        risk_250 = compute_lot_risk(v250, 0.26900, 0.26400)
+        self.assertTrue(risk_250["risk_ok_2usd"])
+        self.assertEqual(risk_250["suggested_lot_2usd"], 50.0)
+        self.assertEqual(risk_250["est_risk_at_suggested_lot"], 0.25)
+        self.assertEqual(_precision_for(0.269), 5)
+
+        msg_250, _ = cloud_main._format_signal_ticket(
+            {
+                "name": "Volatility 250 (1s) Index",
+                "deriv_code": "1HZ250V",
+                "symbol": "DERIV:VOLATILITY_250_1S_INDEX",
+                "status": "A+_BUY",
+                "bias": "BUY",
+                "score": 90,
+                "entry_est": 0.26900,
+                "sl_est": 0.26400,
+                "tp1_est": 0.27900,
+                "tp2_est": 0.28150,
+                "atr15": 0.0032,
+                "precision": 5,
+            }
+        )
+        self.assertIn("Volatility 250 (1s) Index [1s]", msg_250)
+        self.assertIn("0.84%", msg_250)
+
+        radar_txt = cloud_main._format_radar_summary(
+            {
+                "scan_utc": "2026-11-24 12:45:00 UTC",
+                "symbols_fetched": 17,
+                "total_symbols": 17,
+                "elapsed_s": 1.2,
+                "a_plus_count": 0,
+                "b_plus_count": 0,
+                "pullback_count": 0,
+                "watch_count": 0,
+                "results": [],
+            }
+        )
+        self.assertIn("17/17", radar_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

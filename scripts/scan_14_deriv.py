@@ -64,16 +64,23 @@ FALLBACK_WATCHLIST = [
     {"rank": 12, "name": "Jump 10 Index", "symbol": "DERIV:JUMP_10_INDEX", "deriv_code": "JD10", "min_lot": 0.01, "contract_size": 1.0},
     {"rank": 13, "name": "Jump 75 Index", "symbol": "DERIV:JUMP_75_INDEX", "deriv_code": "JD75", "min_lot": 0.01, "contract_size": 1.0},
     {"rank": 14, "name": "Jump 100 Index", "symbol": "DERIV:JUMP_100_INDEX", "deriv_code": "JD100", "min_lot": 0.1, "contract_size": 1.0},
+    {"rank": 15, "name": "Volatility 150 (1s) Index", "symbol": "DERIV:VOLATILITY_150_1S_INDEX", "deriv_code": "1HZ150V", "min_lot": 1.0, "max_lot": 50.0, "contract_size": 1.0},
+    {"rank": 16, "name": "Volatility 5 (1s) Index", "symbol": "DERIV:VOLATILITY_5_1S_INDEX", "deriv_code": "1HZ5V", "min_lot": 0.05, "max_lot": 150.0, "contract_size": 1.0},
+    {"rank": 17, "name": "Volatility 250 (1s) Index", "symbol": "DERIV:VOLATILITY_250_1S_INDEX", "deriv_code": "1HZ250V", "min_lot": 10.0, "max_lot": 50.0, "contract_size": 1.0},
 ]
 
 _FALLBACK_SPECS_BY_CODE = {
-    item["deriv_code"]: (float(item["min_lot"]), float(item["contract_size"]))
+    item["deriv_code"]: (
+        float(item["min_lot"]),
+        float(item["contract_size"]),
+        float(item["max_lot"]) if item.get("max_lot") is not None else None,
+    )
     for item in FALLBACK_WATCHLIST
 }
 
-_TWO_SEC_TWINS = {"R_10", "R_25", "R_50", "R_75", "R_100"}
-_ONE_SEC_TWINS = {"1HZ10V", "1HZ25V", "1HZ50V", "1HZ75V", "1HZ100V"}
-_ONE_SEC_ONLY = {"1HZ15V", "1HZ30V", "1HZ90V"}
+_TWO_SEC_TWINS = {"R_5", "R_10", "R_15", "R_25", "R_30", "R_50", "R_75", "R_90", "R_100"}
+_ONE_SEC_TWINS = {"1HZ5V", "1HZ10V", "1HZ15V", "1HZ25V", "1HZ30V", "1HZ50V", "1HZ75V", "1HZ90V", "1HZ100V"}
+_ONE_SEC_ONLY = {"1HZ150V", "1HZ250V"}
 
 
 def get_mt5_asset_meta(meta: dict[str, Any]) -> dict[str, str]:
@@ -122,14 +129,16 @@ def compute_lot_risk(
     target_risk_usd: float = TARGET_RISK_USD,
     max_min_lot_risk_usd: float = MAX_MIN_LOT_RISK_USD,
 ) -> dict[str, Any]:
-    """Compute real Deriv min-lot USD risk and suggested lot size for a $2.00 (1R) budget."""
+    """Compute real Deriv min-lot USD risk and suggested lot size (capped by MT5 max_lot) for a $2.00 budget."""
     code = str(meta.get("deriv_code", ""))
-    fb_lot, fb_cs = _FALLBACK_SPECS_BY_CODE.get(code, (None, None))
+    fb_lot, fb_cs, fb_max = _FALLBACK_SPECS_BY_CODE.get(code, (None, None, None))
     min_lot = float(meta["min_lot"]) if meta.get("min_lot") is not None else fb_lot
     cs = float(meta["contract_size"]) if meta.get("contract_size") is not None else fb_cs
+    max_lot = float(meta["max_lot"]) if meta.get("max_lot") is not None else fb_max
     if min_lot is None or cs is None or entry_est is None or sl_est is None:
         return {
             "min_lot": min_lot,
+            "max_lot": max_lot,
             "contract_size": cs,
             "min_lot_risk_usd": None,
             "suggested_lot_2usd": None,
@@ -140,6 +149,7 @@ def compute_lot_risk(
     if sl_dist <= 0 or min_lot <= 0 or cs <= 0:
         return {
             "min_lot": min_lot,
+            "max_lot": max_lot,
             "contract_size": cs,
             "min_lot_risk_usd": None,
             "suggested_lot_2usd": None,
@@ -151,9 +161,13 @@ def compute_lot_risk(
     steps = max(1, int(raw_lot // min_lot))
     lot_decimals = len(f"{min_lot:g}".split(".")[1]) if "." in f"{min_lot:g}" else 0
     suggested_lot = round(steps * min_lot, lot_decimals)
+    if max_lot is not None and max_lot >= min_lot and suggested_lot > max_lot:
+        max_steps = max(1, int(max_lot // min_lot))
+        suggested_lot = round(max_steps * min_lot, lot_decimals)
     est_risk = round(suggested_lot * cs * sl_dist, 2)
     return {
         "min_lot": min_lot,
+        "max_lot": max_lot,
         "contract_size": cs,
         "min_lot_risk_usd": min_lot_risk,
         "suggested_lot_2usd": suggested_lot,
@@ -193,7 +207,7 @@ def load_verified_deriv_watchlist(path: Path = WATCHLIST_PATH) -> list[dict[str,
             val = val.strip('"').strip("'")
             if key in ("name", "symbol", "deriv_code"):
                 current[key] = val
-            elif key in ("min_lot", "contract_size"):
+            elif key in ("min_lot", "max_lot", "contract_size"):
                 current[key] = float(val)
             elif key == "verified":
                 current[key] = val.lower() == "true"
@@ -201,7 +215,7 @@ def load_verified_deriv_watchlist(path: Path = WATCHLIST_PATH) -> list[dict[str,
     if current and current.get("verified") is True and str(current.get("symbol", "")).startswith("DERIV:"):
         items.append(current)
 
-    return items if len(items) == 14 else FALLBACK_WATCHLIST
+    return items if len(items) >= len(FALLBACK_WATCHLIST) else FALLBACK_WATCHLIST
 
 
 def _tv_wrap(payload: dict[str, Any]) -> str:
@@ -211,62 +225,70 @@ def _tv_wrap(payload: dict[str, Any]) -> str:
 
 async def _fetch_socket_batch(
     requests_spec: list[tuple[str, str, int]],
-    timeout_s: float = 12.0,
+    timeout_s: float = 14.0,
 ) -> dict[tuple[str, str], list[dict[str, float]]]:
-    """Fetch `(symbol, timeframe, count)` series over a single TradingView WebSocket."""
+    """Fetch `(symbol, timeframe, count)` series over a single TradingView WebSocket with handshake retry."""
     results: dict[tuple[str, str], list[dict[str, float]]] = {}
-    session_map: dict[str, tuple[str, str]] = {}
-    deadline = time.monotonic() + timeout_s
+    for attempt in range(2):
+        remaining_specs = [s for s in requests_spec if (s[0], s[1]) not in results]
+        if not remaining_specs:
+            break
+        session_map: dict[str, tuple[str, str]] = {}
+        deadline = time.monotonic() + timeout_s
+        try:
+            async with websockets.connect(
+                TV_WS_URL,
+                origin="https://www.tradingview.com",
+                user_agent_header="Mozilla/5.0",
+                open_timeout=14,
+                max_size=16 * 1024 * 1024,
+            ) as ws:
+                await ws.recv()
+                await ws.send(_tv_wrap({"m": "set_auth_token", "p": ["unauthorized_user_token"]}))
 
-    async with websockets.connect(
-        TV_WS_URL,
-        origin="https://www.tradingview.com",
-        user_agent_header="Mozilla/5.0",
-        open_timeout=8,
-        max_size=16 * 1024 * 1024,
-    ) as ws:
-        await ws.recv()
-        await ws.send(_tv_wrap({"m": "set_auth_token", "p": ["unauthorized_user_token"]}))
+                for idx, (symbol, tf, count) in enumerate(remaining_specs, 1):
+                    cs = f"cs_{attempt}_{tf}_{idx}"
+                    session_map[cs] = (symbol, tf)
+                    sym_arg = "=" + json.dumps({"symbol": symbol, "adjustment": "splits"})
+                    await ws.send(_tv_wrap({"m": "chart_create_session", "p": [cs, ""]}))
+                    await ws.send(_tv_wrap({"m": "resolve_symbol", "p": [cs, "sds_sym_1", sym_arg]}))
+                    await ws.send(_tv_wrap({"m": "create_series", "p": [cs, "sds_1", "s1", "sds_sym_1", tf, count, ""]}))
 
-        for idx, (symbol, tf, count) in enumerate(requests_spec, 1):
-            cs = f"cs_{tf}_{idx}"
-            session_map[cs] = (symbol, tf)
-            sym_arg = "=" + json.dumps({"symbol": symbol, "adjustment": "splits"})
-            await ws.send(_tv_wrap({"m": "chart_create_session", "p": [cs, ""]}))
-            await ws.send(_tv_wrap({"m": "resolve_symbol", "p": [cs, "sds_sym_1", sym_arg]}))
-            await ws.send(_tv_wrap({"m": "create_series", "p": [cs, "sds_1", "s1", "sds_sym_1", tf, count, ""]}))
+                while len(results) < len(requests_spec):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=min(rem, 4.0))
+                    except asyncio.TimeoutError:
+                        break
 
-        while len(results) < len(requests_spec):
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                break
-            try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=min(rem, 4.0))
-            except asyncio.TimeoutError:
-                break
-
-            for part in re.split(r"~m~\d+~m~", raw)[1:]:
-                if part.startswith("~h~"):
-                    await ws.send(f"~m~{len(part)}~m~{part}")
-                    continue
-                pkt = json.loads(part)
-                if pkt.get("m") == "timescale_update":
-                    cs = pkt["p"][0]
-                    raw_bars = pkt["p"][1].get("sds_1", {}).get("s", [])
-                    if cs in session_map and raw_bars:
-                        parsed = [
-                            {
-                                "ts": float(b["v"][0]),
-                                "open": float(b["v"][1]),
-                                "high": float(b["v"][2]),
-                                "low": float(b["v"][3]),
-                                "close": float(b["v"][4]),
-                                "volume": float(b["v"][5]) if len(b["v"]) > 5 else 1.0,
-                            }
-                            for b in raw_bars
-                        ]
-                        parsed.sort(key=lambda x: x["ts"])
-                        results[session_map[cs]] = parsed
+                    for part in re.split(r"~m~\d+~m~", raw)[1:]:
+                        if part.startswith("~h~"):
+                            await ws.send(f"~m~{len(part)}~m~{part}")
+                            continue
+                        pkt = json.loads(part)
+                        if pkt.get("m") == "timescale_update":
+                            cs = pkt["p"][0]
+                            raw_bars = pkt["p"][1].get("sds_1", {}).get("s", [])
+                            if cs in session_map and raw_bars:
+                                parsed = [
+                                    {
+                                        "ts": float(b["v"][0]),
+                                        "open": float(b["v"][1]),
+                                        "high": float(b["v"][2]),
+                                        "low": float(b["v"][3]),
+                                        "close": float(b["v"][4]),
+                                        "volume": float(b["v"][5]) if len(b["v"]) > 5 else 1.0,
+                                    }
+                                    for b in raw_bars
+                                ]
+                                parsed.sort(key=lambda x: x["ts"])
+                                results[session_map[cs]] = parsed
+        except (TimeoutError, asyncio.TimeoutError, OSError):
+            if attempt == 1 and not results:
+                raise
+            await asyncio.sleep(0.4)
 
     return results
 
@@ -278,10 +300,10 @@ async def fetch_all_market_data(items: list[dict[str, Any]]) -> dict[tuple[str, 
         specs.append((item["symbol"], "5", 600))
         specs.append((item["symbol"], "60", 250))
 
-    combined = await _fetch_socket_batch(specs, timeout_s=15.0)
+    combined = await _fetch_socket_batch(specs, timeout_s=16.0)
     missing = [s for s in specs if (s[0], s[1]) not in combined]
     if missing:
-        combined.update(await _fetch_socket_batch(missing, timeout_s=10.0))
+        combined.update(await _fetch_socket_batch(missing, timeout_s=12.0))
     return combined
 
 
@@ -806,6 +828,8 @@ def _precision_for(price: float) -> int:
         return 2
     if price >= 100:
         return 3
+    if price < 1.0:
+        return 5
     return 4
 
 
@@ -1092,7 +1116,7 @@ async def run_once_async(
     watches = [r for r in results if r["status"] == "WATCH"]
 
     payload: dict[str, Any] = {
-        "scanner_version": "v2.8.1",
+        "scanner_version": "v2.8.2",
         "scan_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "elapsed_s": elapsed,
         "symbols_fetched": sum(1 for item in watchlist if (item["symbol"], "5") in raw_data),
@@ -1113,14 +1137,15 @@ async def run_once_async(
 
 
 def run_once(watchlist: list[dict[str, Any]], persist: bool = True) -> dict[str, Any]:
-    """Execute one full 14-symbol scan synchronously (CLI wrapper)."""
+    """Execute one full watchlist scan synchronously (CLI wrapper)."""
     return asyncio.run(run_once_async(watchlist, persist=persist))
 
 
 def print_summary(payload: dict[str, Any]) -> None:
     """Print concise scan table preserving strict N/D formatting."""
+    total_sym = payload.get("total_symbols") or len(payload.get("results", [])) or len(FALLBACK_WATCHLIST)
     print(
-        f"RADAR {payload.get('scanner_version', 'v2.3')} (14 DERIV) | {payload['scan_utc']} | {payload['symbols_fetched']}/14 en {payload['elapsed_s']}s | "
+        f"RADAR {payload.get('scanner_version', 'v2.8.2')} ({total_sym} DERIV) | {payload['scan_utc']} | {payload['symbols_fetched']}/{total_sym} en {payload['elapsed_s']}s | "
         f"A+: {payload['a_plus_count']} | B+: {payload['b_plus_count']} | PULLBACK: {payload['pullback_count']} | WATCH: {payload['watch_count']}"
     )
     print("-" * 108)
@@ -1212,9 +1237,10 @@ def run_watch(watchlist: list[dict[str, Any]], max_cycles: int) -> int:
                     already_alerted.add((str(h["symbol"]), str(h["closed_bar_utc"])))
 
             top = payload["results"][0] if payload["results"] else {}
+            total_sym = payload.get("total_symbols") or len(watchlist)
             log_line = (
                 f"{payload['scan_utc']} | Cycle {cycle}/{max_cycles} | "
-                f"{payload['symbols_fetched']}/14 ({payload['elapsed_s']}s) | "
+                f"{payload['symbols_fetched']}/{total_sym} ({payload['elapsed_s']}s) | "
                 f"A+:{payload['a_plus_count']} B+:{payload['b_plus_count']} "
                 f"PB:{payload['pullback_count']} W:{payload['watch_count']} | "
                 f"Top:{top.get('deriv_code', 'N/D')}:{top.get('status', 'N/D')}({top.get('score', 0)})"

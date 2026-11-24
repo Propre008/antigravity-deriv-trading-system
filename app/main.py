@@ -25,10 +25,13 @@ from scripts.scan_14_deriv import (
     run_once_async,
 )
 
-app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.8.1")
+app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.8.2")
 store = CloudStateStore()
 
 SYMBOL_ALIASES = {
+    "V5": "1HZ5V",
+    "V5_1S": "1HZ5V",
+    "V51S": "1HZ5V",
     "V10": "R_10",
     "V10_2S": "R_10",
     "V102S": "R_10",
@@ -56,6 +59,12 @@ SYMBOL_ALIASES = {
     "V100": "R_100",
     "V100_2S": "R_100",
     "V1002S": "R_100",
+    "V150": "1HZ150V",
+    "V150_1S": "1HZ150V",
+    "V1501S": "1HZ150V",
+    "V250": "1HZ250V",
+    "V250_1S": "1HZ250V",
+    "V2501S": "1HZ250V",
     "STEP": "STEP_INDEX",
     "J10": "JD10",
     "J75": "JD75",
@@ -251,6 +260,11 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     )
 
     runner_line = _format_runner_line(row)
+    spread_warn = (
+        "⚠️ <i>Spread min ~0.84% sur 250(1s) — vérifie l'écart avant d'entrer.</i>\n"
+        if str(row.get("deriv_code", "")).upper() == "1HZ250V"
+        else ""
+    )
 
     msg = (
         f"{side_header} — {name}{badge_sp}</b>\n"
@@ -264,7 +278,8 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         f"• 💰 <b>TP1 (2.0R) :</b> <code>{row.get('tp1_est')}</code>\n"
         f"• 🎯 <b>TP2 (2.5R) :</b> <code>{row.get('tp2_est')}</code>\n"
         f"{runner_line}"
-        f"{ext_warn_line}\n"
+        f"{ext_warn_line}"
+        f"{spread_warn}\n"
         f"⚙️ <i>{trig} • {kumo} • ADX {row.get('adx')} • RSI 1h {row.get('rsi_1h')} • R:R {row.get('rr_struct')}</i>"
     )
     markup = {
@@ -273,11 +288,13 @@ def _format_signal_ticket(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return msg, markup
 
 
-def _format_radar_summary(payload: dict[str, Any], header_label: str = "RADAR CLOUD 14 INDICES DERIV") -> str:
+def _format_radar_summary(payload: dict[str, Any], header_label: str | None = None) -> str:
     results = payload.get("results", [])
+    total = int(payload.get("total_symbols") or len(results) or 17)
+    title = header_label or f"RADAR CLOUD {total} INDICES DERIV"
     lines = [
-        f"🛰️ <b>{html.escape(header_label)}</b>",
-        f"🕒 {html.escape(str(payload.get('scan_utc')))} | {payload.get('symbols_fetched')}/14 en {payload.get('elapsed_s')}s",
+        f"🛰️ <b>{html.escape(title)}</b>",
+        f"🕒 {html.escape(str(payload.get('scan_utc')))} | {payload.get('symbols_fetched')}/{total} en {payload.get('elapsed_s')}s",
         f"🟢 A+: <b>{payload.get('a_plus_count', 0)}</b> | 🔵 B+: <b>{payload.get('b_plus_count', 0)}</b> | 🟡 Pullback: <b>{payload.get('pullback_count', 0)}</b> | 👀 Watch: <b>{payload.get('watch_count', 0)}</b>",
         "",
     ]
@@ -290,7 +307,7 @@ def _format_radar_summary(payload: dict[str, Any], header_label: str = "RADAR CL
         "WATCH": "👀",
         "NO-TRADE": "⚪",
     }
-    for r in results[:10]:
+    for r in results[:20]:
         st = str(r.get("status", "NO-TRADE"))
         em = emoji_map.get(st, "⚪")
         code = html.escape(str(r.get("deriv_code", "")))
@@ -358,7 +375,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "service": "antigravity-deriv-sniper",
-        "version": "v2.8.1-cloud",
+        "version": "v2.8.2-cloud",
         "blob_configured": store.has_blob,
     }
 
@@ -735,17 +752,18 @@ async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tup
     args = parts[1:]
     watchlist = load_verified_deriv_watchlist()
 
+    total_wl = len(watchlist)
     if cmd == "/start":
         msg = (
             "🤖 <b>Antigravity Deriv Sniper — Mode Cloud 24h/24</b>\n\n"
-            "Système actif sur <b>14 indices Deriv</b> (<code>SMC V2.1 + Ichimoku 5m/1h</code>, mémoire 50h).\n\n"
+            f"Système actif sur <b>{total_wl} indices Deriv</b> (<code>SMC V2.1 + Ichimoku 5m/1h</code>, mémoire 50h).\n\n"
             "📌 <b>Commandes rapides :</b>\n"
-            "• /scan — Scanner les 14 indices en direct\n"
+            f"• /scan — Scanner les {total_wl} indices en direct\n"
             "• /top — Setups A+, B+ et Pullbacks pré-ciblés\n"
-            "• /chart R_50 — Fiche & lien direct TradingView\n"
+            "• /chart R_50 — Fiche &amp; lien direct TradingView\n"
             "• /stats — État du compte ($10 / 1R=$2)\n"
             "• /open /close — Journaliser tes trades MT5\n"
-            "• /help — Guide École de Trading & liste des 14 codes"
+            f"• /help — Guide École de Trading &amp; liste des {total_wl} codes"
         )
         markup = {"inline_keyboard": [[{"text": "🌐 Ouvrir Dashboard Live", "url": app_url}]]}
         return msg, markup
@@ -778,10 +796,10 @@ async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tup
 
     if cmd == "/chart":
         if not args:
-            return "ℹ️ Utilisation : <code>/chart R_50</code> (exemples : <code>JD75</code>, <code>R_75</code>, <code>STEP_INDEX</code>, <code>1HZ10V</code>).", None
+            return "ℹ️ Utilisation : <code>/chart R_50</code> (exemples : <code>JD75</code>, <code>R_75</code>, <code>1HZ150V</code>, <code>1HZ5V</code>).", None
         item = _resolve_watchlist_item(args[0], watchlist)
         if not item:
-            return f"❌ Indice inconnu : <code>{html.escape(args[0])}</code>. Tape /help pour la liste des 14 codes.", None
+            return f"❌ Indice inconnu : <code>{html.escape(args[0])}</code>. Tape /help pour la liste des {total_wl} codes.", None
         raw = await fetch_all_market_data([item])
         bundle = prepare_chart_bundle(item, raw.get((item["symbol"], "5"), []), raw.get((item["symbol"], "60"), []))
         return _format_chart_card(bundle["analysis"])
@@ -850,7 +868,7 @@ async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tup
         "• <b>RSI 1h [25..68]</b> : pas en surchauffe sur le 1h\n"
         "• <b>R:R ≥ 2.0</b> : minimum +$4.00 visés pour $2.00 risqués\n"
         "• <b>Anti-Poursuite ≤ 0.40 ATR</b> : on ne chasse jamais une fusée déjà partie\n\n"
-        f"📋 <b>14 Codes Deriv vérifiés :</b>\n{codes}"
+        f"📋 <b>{total_wl} Codes Deriv vérifiés :</b>\n{codes}"
     )
     return help_msg, {"inline_keyboard": [[{"text": "🌐 Ouvrir Dashboard Live", "url": app_url}]]}
 
@@ -984,7 +1002,7 @@ async function loadLive() {
     const data = await res.json();
     const s = data.scan;
     const j = data.journal;
-    document.getElementById('meta').textContent = `${s.scan_utc} • ${s.symbols_fetched}/14 indices en ${s.elapsed_s}s (0 Mo RAM PC)`;
+    document.getElementById('meta').textContent = `${s.scan_utc} • ${s.symbols_fetched}/${s.total_symbols || s.results.length} indices en ${s.elapsed_s}s (0 Mo RAM PC)`;
     document.getElementById('equity').textContent = `$${j.equity_usd.toFixed(2)} (${j.cum_r >= 0 ? '+' : ''}${j.cum_r.toFixed(2)}R)`;
     document.getElementById('bullets').textContent = `${j.bullets_left}`;
     document.getElementById('guard').textContent = j.guardrail_status;
