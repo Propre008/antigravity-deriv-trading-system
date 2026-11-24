@@ -996,10 +996,10 @@ async function loadLive() {
       const tr = document.createElement('tr');
       const sltp = r.sl_est ? `${r.sl_est} → ${r.tp1_est}` : 'N/D';
       const note = r.pre_stage_watch || r.note || '';
-      const tb = r.tick_badge ? `<span class="badge ${r.tick_badge === '2s' ? 'pb' : (r.tick_badge === '1s' ? 'bp' : 'nt')}" style="margin-left:6px">${r.tick_badge}</span>` : '';
+      const tickPill = r.tick_badge ? `<span class="badge ${r.tick_badge === '2s' ? 'pb' : (r.tick_badge === '1s' ? 'bp' : 'nt')}" style="margin-left:6px">${r.tick_badge}</span>` : '';
       tr.innerHTML = `
         <td><span class="${badgeClass(r.status)}">${r.status} (${r.score})</span></td>
-        <td><b>${r.name}</b>${tb}<br><small style="color:#8fa3bf">${r.deriv_code}</small></td>
+        <td><b>${r.name}</b>${tickPill}<br><small style="color:#8fa3bf">${r.deriv_code}</small></td>
         <td><b>${r.live_price ?? 'N/D'}</b><br><small style="color:#8fa3bf">Fermé: ${r.closed_price ?? 'N/D'}</small></td>
         <td>${r.kumo_state ?? 'N/D'}</td>
         <td>${r.adx != null ? r.adx.toFixed(1) : 'N/D'}</td>
