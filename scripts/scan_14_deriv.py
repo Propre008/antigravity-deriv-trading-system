@@ -48,16 +48,20 @@ WATCHER_LOG_PATH = ROOT_DIR / "data" / "watcher.log"
 
 MAX_MIN_LOT_RISK_USD = 6.00
 TARGET_RISK_USD = 2.50
-ADX_STRICT_MIN = 25.0
-ADX_1H_MIN = 20.0
+ADX_STRICT_MIN = 22.0
+ADX_1H_MIN = 18.0
 EXTENSION_MAX_ATR = 0.40
-BOS_OPEN_MAX_TENKAN_ATR = 1.05
-BOS_CLOSE_MAX_TENKAN_ATR = 1.95
+BOS_OPEN_MAX_TENKAN_ATR = 1.15
+BOS_CLOSE_MAX_TENKAN_ATR = 2.00
 BOS_CLOSE_MAX_KIJUN_ATR = 3.55
-PULLBACK_CLOSE_MAX_TENKAN_ATR = 1.25
-RSI_5M_BUY_MAX = 68.0
-RSI_5M_SELL_MIN = 32.0
+PULLBACK_CLOSE_MAX_TENKAN_ATR = 1.35
+RSI_5M_BUY_MAX = 69.0
+RSI_5M_SELL_MIN = 31.0
 RSI_5M_SELL_CRASH_MIN = 24.0
+RSI_1H_MIN = 22.0
+RSI_1H_MAX = 75.0
+RSI_1H_TREND_MIN = 20.0
+RSI_1H_TREND_MAX = 80.0
 ALERT_COOLDOWN_S = 1800
 
 FALLBACK_WATCHLIST = [
@@ -709,13 +713,16 @@ def _evaluate_direction(
         )
     )
     adx_strict = adx >= ADX_STRICT_MIN
-    adx_soft_ok = adx >= 20.0
-    rsi_strict = rsi_1h is not None and 25.0 <= rsi_1h <= 68.0
-    rsi_soft_ok = rsi_1h is not None and 22.0 <= rsi_1h <= 73.0
+    adx_soft_ok = adx >= 18.0
 
-    # v3.0 Lock #4: 1h Kumo + ADX(14) >= 20 + DI alignment
+    # v3.1 Lock #4: 1h Kumo + ADX(14) >= 18 + DI alignment
     adx_1h_val = float(htf_trend["adx"]) if (htf_trend and htf_trend.get("adx") is not None) else None
     strong_htf_momentum = bool(adx_1h_val is not None and adx_1h_val >= 35.0)
+    trending_htf = bool(adx_1h_val is not None and adx_1h_val >= 25.0)
+    rsi_1h_lo = RSI_1H_TREND_MIN if trending_htf else RSI_1H_MIN
+    rsi_1h_hi = RSI_1H_TREND_MAX if trending_htf else RSI_1H_MAX
+    rsi_strict = rsi_1h is not None and rsi_1h_lo <= rsi_1h <= rsi_1h_hi
+    rsi_soft_ok = rsi_1h is not None and (rsi_1h_lo - 4.0) <= rsi_1h <= (rsi_1h_hi + 4.0)
     if htf_trend is not None:
         expected_1h = "ABOVE_KUMO" if is_buy else "BELOW_KUMO"
         p1h, m1h = htf_trend.get("plus_di"), htf_trend.get("minus_di")
@@ -1105,7 +1112,9 @@ def _analyze_with_context(
                 reasons.append("DI 1h opposé")
         if rsi_1h is None:
             reasons.append("RSI1h N/D")
-        elif not (25.0 <= rsi_1h <= 68.0):
+        elif not (RSI_1H_TREND_MIN <= rsi_1h <= RSI_1H_TREND_MAX) or (
+            (htf_trend is None or (htf_trend.get("adx") or 0) < 25.0) and not (RSI_1H_MIN <= rsi_1h <= RSI_1H_MAX)
+        ):
             reasons.append(f"RSI 1h={rsi_1h:.0f}")
         if best.get("fomo_blocked"):
             reasons.append(f"Anti-FOMO ({best.get('dist_tenkan_atr', 0):.1f}ATR)")
@@ -1286,7 +1295,7 @@ async def run_once_async(
     watches = [r for r in results if r["status"] == "WATCH"]
 
     payload: dict[str, Any] = {
-        "scanner_version": "v3.0",
+        "scanner_version": "v3.1",
         "scan_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "elapsed_s": elapsed,
         "symbols_fetched": sum(1 for item in watchlist if (item["symbol"], "5") in raw_data),

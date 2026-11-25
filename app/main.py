@@ -30,7 +30,7 @@ from scripts.scan_14_deriv import (
     run_once_async,
 )
 
-app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="3.0.0")
+app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="3.1.0")
 store = CloudStateStore()
 
 SYMBOL_ALIASES = {
@@ -396,7 +396,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "service": "antigravity-deriv-sniper",
-        "version": "v3.0-cloud",
+        "version": "v3.1-cloud",
         "blob_configured": store.has_blob,
     }
 

@@ -263,7 +263,7 @@ class TestCloudApi(unittest.TestCase):
         weak_bos_bar = {"open": 105.0, "high": 106.2, "low": 103.0, "close": 106.0}  # body=1.0 / range=3.2 = 31% < 40%
 
         low_adx = _evaluate_direction(
-            "BUY", strong_bar, ichi, {"adx": 24.5, "atr15": 1.0, "plus_di": 30.0, "minus_di": 12.0}, 60.0, smc
+            "BUY", strong_bar, ichi, {"adx": 21.5, "atr15": 1.0, "plus_di": 30.0, "minus_di": 12.0}, 60.0, smc
         )
         self.assertEqual(low_adx["cycle_status"], "WATCH")
 
@@ -273,7 +273,7 @@ class TestCloudApi(unittest.TestCase):
         self.assertNotIn(weak_bos["trigger_kind"], ("BOS_20", "BOS_5"))
 
         good_b_plus = _evaluate_direction(
-            "BUY", strong_bar, ichi, {"adx": 28.69, "atr15": 1.0, "plus_di": 30.0, "minus_di": 12.0}, 70.0, smc
+            "BUY", strong_bar, ichi, {"adx": 28.69, "atr15": 1.0, "plus_di": 30.0, "minus_di": 12.0}, 77.0, smc
         )
         self.assertEqual(good_b_plus["cycle_status"], "B+_BUY")
         self.assertTrue(good_b_plus["runner_clear"])
@@ -647,7 +647,7 @@ class TestCloudApi(unittest.TestCase):
 
         self.assertEqual(TARGET_RISK_USD, 2.50)
         self.assertEqual(MAX_MIN_LOT_RISK_USD, 6.00)
-        self.assertEqual(ADX_STRICT_MIN, 25.0)
+        self.assertEqual(ADX_STRICT_MIN, 22.0)
         self.assertEqual(EXTENSION_MAX_ATR, 0.40)
         self.assertEqual(ALERT_COOLDOWN_S, 1800)
 
