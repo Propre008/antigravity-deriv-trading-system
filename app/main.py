@@ -30,7 +30,7 @@ from scripts.scan_14_deriv import (
     run_once_async,
 )
 
-app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="2.9.0")
+app = FastAPI(title="Antigravity Deriv Sniper Cloud", version="3.0.0")
 store = CloudStateStore()
 
 SYMBOL_ALIASES = {
@@ -396,7 +396,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "service": "antigravity-deriv-sniper",
-        "version": "v2.9-cloud",
+        "version": "v3.0-cloud",
         "blob_configured": store.has_blob,
     }
 
@@ -882,12 +882,12 @@ async def _handle_telegram_command(chat_id: str, text: str, app_url: str) -> tup
         code_items.append(f"<code>{html.escape(i['deriv_code'])}</code>{html.escape(tag)}")
     codes = ", ".join(code_items)
     help_msg = (
-        "🎓 <b>Guide École de Trading &amp; Commandes</b>\n\n"
-        "• <b>ABOVE / BELOW KUMO</b> : hors du brouillard Ichimoku (seul endroit autorisé)\n"
-        "• <b>ADX ≥ 25</b> : moteur fort pour éliminer les ranges mous\n"
-        "• <b>RSI 1h [25..68] + A+ uniquement</b> : alertes Telegram filtrées en Mode Sniper Strict (cooldown 30m)\n"
-        "• <b>R:R ≥ 2.0</b> : minimum +$5.00 visés pour $2.50 risqués (plafond lot min $6.00 sur compte $30)\n"
-        "• <b>Anti-Poursuite ≤ 0.40 ATR</b> : bloque tout ticket déjà parti loin de l'entrée\n\n"
+        "🎓 <b>Guide École de Trading &amp; Commandes (v3.0 Anti-FOMO)</b>\n\n"
+        "• <b>Double Alignement 5m + 1h Hors-Kumo</b> : nuages 5m et 1h alignés + ADX 5m ≥ 25 + ADX 1h ≥ 20\n"
+        "• <b>Anti-Élastique Ichimoku</b> : bloque tout BOS parti loin de Tenkan (&gt;1.05 ATR à l'ouverture ou &gt;1.95 ATR à la clôture)\n"
+        "• <b>1re Bougie BOS ou Repli</b> : interdit d'acheter/vendre la 6e bougie d'un rallye (RSI 5m ≤ 68 en BUY)\n"
+        "• <b>SL Structurel sous Tenkan</b> + <b>R:R ≥ 2.0</b> ($2.50 cible, plafond lot min $6.00 sur compte $30)\n"
+        "• <b>Anti-Poursuite ≤ 0.40 ATR</b> : bloque tout ticket déjà parti loin de l'entrée (cooldown 30m)\n\n"
         f"📋 <b>{total_wl} Codes Deriv vérifiés :</b>\n{codes}"
     )
     return help_msg, {"inline_keyboard": [[{"text": "🌐 Ouvrir Dashboard Live", "url": app_url}]]}

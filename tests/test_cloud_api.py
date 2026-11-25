@@ -242,7 +242,7 @@ class TestCloudApi(unittest.TestCase):
         self.assertEqual(jd75_risk["suggested_lot_2usd"], 0.08)
         self.assertEqual(jd75_risk["est_risk_at_suggested_lot"], 2.4)
 
-        ichi = {"state": "ABOVE_KUMO", "tenkan": 102.0, "kijun": 100.0, "tk_bull": True, "tk_bear": False}
+        ichi = {"state": "ABOVE_KUMO", "tenkan": 104.5, "kijun": 103.0, "tk_bull": True, "tk_bear": False}
         smc = {
             "bull_fvgs": [],
             "bear_fvgs": [],
@@ -811,6 +811,80 @@ class TestCloudApi(unittest.TestCase):
                 scan2 = self.client.get("/api/scan", headers={"Authorization": "Bearer test-cron-secret"})
             self.assertEqual(scan2.status_code, 200)
             self.assertEqual(scan2.json()["alerts_sent"], [])
+
+    def test_v30_anti_fomo_blocks_1hz30v_climax_and_enforces_1h_mtf_and_structural_sl(self) -> None:
+        from scripts.scan_14_deriv import _evaluate_direction
+
+        # Exact 1HZ30V 06:30 UTC FOMO climax bar (opened +1.94 ATR above Tenkan, closed +2.35 ATR, RSI 5m=73.5, 6/7 green bars, ADX 1h=17.9)
+        ichi_v30 = {"state": "ABOVE_KUMO", "tenkan": 6750.14, "kijun": 6738.28, "tk_bull": True, "tk_bear": False}
+        dmi_v30 = {"adx": 27.5, "atr15": 9.91, "plus_di": 40.3, "minus_di": 12.1}
+        climax_bar = {"open": 6769.30, "high": 6773.95, "low": 6769.30, "close": 6773.43}
+        smc_v30 = {
+            "bull_fvgs": [],
+            "bear_fvgs": [],
+            "bull_obs": [],
+            "bear_obs": [],
+            "nearest_bull_fvg": None,
+            "nearest_bear_fvg": None,
+            "prior_high_20": 6768.93,
+            "prior_low_20": 6726.32,
+            "int_high_5": 6768.93,
+            "int_low_5": 6755.14,
+            "recent_low_2": 6765.22,
+            "recent_high_2": 6773.95,
+            "prev_already_bos_buy": True,
+            "prev_already_bos_sell": False,
+            "same_dir_bull_7": 6,
+            "same_dir_bear_7": 1,
+            "swing_high_20": 6773.95,
+            "swing_low_20": 6726.32,
+            "session_high_180": 6773.95,
+            "session_low_180": 6650.0,
+        }
+        htf_weak = {"state": "ABOVE_KUMO", "adx": 17.85, "plus_di": 20.1, "minus_di": 15.2}
+        res_climax = _evaluate_direction(
+            "BUY", climax_bar, ichi_v30, dmi_v30, 66.0, smc_v30, smc_1h=None, rsi_5m=73.5, htf_trend=htf_weak
+        )
+        self.assertNotIn(res_climax["cycle_status"], ("A+_BUY", "B+_BUY"))
+        self.assertTrue(res_climax["fomo_blocked"])
+        self.assertFalse(res_climax["htf_1h_ok"])
+        self.assertFalse(res_climax["rsi_5m_ok"])
+        # Structural SL must sit below Tenkan (6750.14 - 9.91 = 6740.23), NEVER floating at 6757.97 above Tenkan!
+        self.assertLess(res_climax["sl_est"], ichi_v30["tenkan"])
+
+        # Even if 1h were strong (ADX 28), an overextended climax bar becomes PULLBACK (never A+)
+        htf_strong_bull = {"state": "ABOVE_KUMO", "adx": 28.0, "plus_di": 26.0, "minus_di": 12.0}
+        res_pullback = _evaluate_direction(
+            "BUY", climax_bar, ichi_v30, dmi_v30, 62.0, smc_v30, smc_1h=None, rsi_5m=73.5, htf_trend=htf_strong_bull
+        )
+        self.assertEqual(res_pullback["cycle_status"], "PULLBACK")
+
+        # JD100 1h IN_KUMO trap is blocked even when 5m trigger looks clean
+        ichi_sell = {"state": "BELOW_KUMO", "tenkan": 48.60, "kijun": 48.90, "tk_bull": False, "tk_bear": True}
+        dmi_sell = {"adx": 29.0, "atr15": 0.30, "plus_di": 12.0, "minus_di": 31.0}
+        clean_sell_bar = {"open": 48.55, "high": 48.58, "low": 48.32, "close": 48.35}
+        smc_sell = dict(
+            smc_v30,
+            prior_low_20=48.42,
+            int_low_5=48.42,
+            recent_high_2=48.62,
+            prev_already_bos_sell=False,
+            same_dir_bear_7=3,
+        )
+        htf_in_kumo = {"state": "IN_KUMO", "adx": 14.7, "plus_di": 18.0, "minus_di": 19.0}
+        res_jd100 = _evaluate_direction(
+            "SELL", clean_sell_bar, ichi_sell, dmi_sell, 45.0, smc_sell, smc_1h=None, rsi_5m=42.0, htf_trend=htf_in_kumo
+        )
+        self.assertEqual(res_jd100["cycle_status"], "WATCH")
+        self.assertFalse(res_jd100["htf_1h_ok"])
+
+        # Genuine R_100 19:20 UTC style first-bar breakdown near Tenkan with 1h BELOW_KUMO + ADX 36 -> passes A+_SELL!
+        htf_strong_bear = {"state": "BELOW_KUMO", "adx": 36.2, "plus_di": 11.0, "minus_di": 32.0}
+        res_r100 = _evaluate_direction(
+            "SELL", clean_sell_bar, ichi_sell, dmi_sell, 40.0, smc_sell, smc_1h=None, rsi_5m=36.2, htf_trend=htf_strong_bear
+        )
+        self.assertEqual(res_r100["cycle_status"], "A+_SELL")
+        self.assertGreater(res_r100["sl_est"], ichi_sell["tenkan"])
 
 
 if __name__ == "__main__":

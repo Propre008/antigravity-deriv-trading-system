@@ -49,7 +49,15 @@ WATCHER_LOG_PATH = ROOT_DIR / "data" / "watcher.log"
 MAX_MIN_LOT_RISK_USD = 6.00
 TARGET_RISK_USD = 2.50
 ADX_STRICT_MIN = 25.0
+ADX_1H_MIN = 20.0
 EXTENSION_MAX_ATR = 0.40
+BOS_OPEN_MAX_TENKAN_ATR = 1.05
+BOS_CLOSE_MAX_TENKAN_ATR = 1.95
+BOS_CLOSE_MAX_KIJUN_ATR = 3.55
+PULLBACK_CLOSE_MAX_TENKAN_ATR = 1.25
+RSI_5M_BUY_MAX = 68.0
+RSI_5M_SELL_MIN = 32.0
+RSI_5M_SELL_CRASH_MIN = 24.0
 ALERT_COOLDOWN_S = 1800
 
 FALLBACK_WATCHLIST = [
@@ -543,6 +551,13 @@ def detect_smc_zones_180(
                         bear_obs.append({"bottom": bottom, "top": top, "idx": m})
                     break
 
+    prev_already_bos_buy = bool(n >= 22 and bars[-2]["close"] > max(b["high"] for b in bars[-22:-2]))
+    prev_already_bos_sell = bool(n >= 22 and bars[-2]["close"] < min(b["low"] for b in bars[-22:-2]))
+    same_dir_bull_7 = sum(1 for b in bars[-7:] if b["close"] > b["open"])
+    same_dir_bear_7 = sum(1 for b in bars[-7:] if b["close"] < b["open"])
+    recent_low_2 = min(bars[-1]["low"], bars[-2]["low"]) if n >= 2 else bars[-1]["low"]
+    recent_high_2 = max(bars[-1]["high"], bars[-2]["high"]) if n >= 2 else bars[-1]["high"]
+
     return {
         "swing_high_20": max(b["high"] for b in bars[-20:]),
         "swing_low_20": min(b["low"] for b in bars[-20:]),
@@ -550,6 +565,12 @@ def detect_smc_zones_180(
         "prior_low_20": min(b["low"] for b in bars[-21:-1]),
         "int_high_5": max(b["high"] for b in bars[-6:-1]),
         "int_low_5": min(b["low"] for b in bars[-6:-1]),
+        "recent_low_2": recent_low_2,
+        "recent_high_2": recent_high_2,
+        "prev_already_bos_buy": prev_already_bos_buy,
+        "prev_already_bos_sell": prev_already_bos_sell,
+        "same_dir_bull_7": same_dir_bull_7,
+        "same_dir_bear_7": same_dir_bear_7,
         "session_high_180": max(b["high"] for b in bars[-lookback:]),
         "session_low_180": min(b["low"] for b in bars[-lookback:]),
         "bull_fvgs": bull_fvgs,
@@ -637,8 +658,10 @@ def _evaluate_direction(
     rsi_1h: float | None,
     smc: dict[str, Any],
     smc_1h: dict[str, Any] | None = None,
+    rsi_5m: float | None = None,
+    htf_trend: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate closed-candle confirmation, A+/B+ tier, and structural obstacle R:R."""
+    """Evaluate closed-candle confirmation, v3.0 Anti-FOMO/1h gates, A+/B+ tier, and structural obstacle R:R."""
     is_buy = direction == "BUY"
     o, h, l, c = closed_bar["open"], closed_bar["high"], closed_bar["low"], closed_bar["close"]
     adx = dmi["adx"]
@@ -653,6 +676,10 @@ def _evaluate_direction(
             "score": 0,
             "candle_ok": False,
             "has_confirm_trigger": False,
+            "fomo_blocked": False,
+            "htf_1h_ok": False,
+            "rsi_5m_ok": False,
+            "dist_tenkan_atr": None,
             "trigger_kind": "N/D",
             "entry_est": c,
             "sl_est": None,
@@ -686,6 +713,37 @@ def _evaluate_direction(
     rsi_strict = rsi_1h is not None and 25.0 <= rsi_1h <= 68.0
     rsi_soft_ok = rsi_1h is not None and 22.0 <= rsi_1h <= 73.0
 
+    # v3.0 Lock #4: 1h Kumo + ADX(14) >= 20 + DI alignment
+    adx_1h_val = float(htf_trend["adx"]) if (htf_trend and htf_trend.get("adx") is not None) else None
+    strong_htf_momentum = bool(adx_1h_val is not None and adx_1h_val >= 35.0)
+    if htf_trend is not None:
+        expected_1h = "ABOVE_KUMO" if is_buy else "BELOW_KUMO"
+        p1h, m1h = htf_trend.get("plus_di"), htf_trend.get("minus_di")
+        di_1h_ok = True if (p1h is None or m1h is None) else ((p1h > m1h) if is_buy else (m1h > p1h))
+        htf_1h_ok = bool(
+            htf_trend.get("state") == expected_1h
+            and adx_1h_val is not None
+            and adx_1h_val >= ADX_1H_MIN
+            and di_1h_ok
+        )
+    else:
+        htf_1h_ok = True
+
+    # v3.0 Lock #3: 5m RSI(14) anti-exhaustion gate
+    if rsi_5m is not None:
+        rsi_5m_ok = (
+            bool(rsi_5m <= RSI_5M_BUY_MAX)
+            if is_buy
+            else bool(rsi_5m >= RSI_5M_SELL_MIN or (strong_htf_momentum and rsi_5m >= RSI_5M_SELL_CRASH_MIN))
+        )
+    else:
+        rsi_5m_ok = True
+
+    # v3.0 Lock #1: Ichimoku Tenkan/Kijun equilibrium stretch distances
+    open_tenkan_atr = abs(o - ichi["tenkan"]) / atr
+    dist_tenkan_atr = abs(c - ichi["tenkan"]) / atr
+    dist_kijun_atr = abs(c - ichi["kijun"]) / atr
+
     # Tap detection for FVG / OB / Tenkan / Kijun
     fvgs = smc["bull_fvgs"] if is_buy else smc["bear_fvgs"]
     obs = smc["bull_obs"] if is_buy else smc["bear_obs"]
@@ -710,25 +768,51 @@ def _evaluate_direction(
         h >= ichi["kijun"] - 0.25 * atr and c < ichi["kijun"]
     )
 
-    pullback_bounce = bool(
+    raw_pullback_bounce = bool(
         candle_ok
         and (((tapped_zone is not None or tapped_tenkan) and (c > ichi["kijun"] if is_buy else c < ichi["kijun"])) or tapped_kijun)
     )
+    pullback_stretch_ok = bool(
+        (dist_tenkan_atr <= PULLBACK_CLOSE_MAX_TENKAN_ATR and dist_kijun_atr <= 2.60)
+        or (tapped_zone is not None and dist_tenkan_atr <= BOS_CLOSE_MAX_TENKAN_ATR and dist_kijun_atr <= BOS_CLOSE_MAX_KIJUN_ATR)
+    )
+    pullback_bounce = bool(raw_pullback_bounce and pullback_stretch_ok)
+
     tight_wick = bar_range > 0 and opposing_wick <= 0.30 * bar_range
     bos_body_ok = bar_range > 0 and body >= 0.40 * bar_range
-    clean_bos_20 = bool(
+    raw_bos_20 = bool(
         candle_ok
         and bos_body_ok
         and tight_wick
         and ((is_buy and c > smc["prior_high_20"]) or (not is_buy and c < smc["prior_low_20"]))
     )
-    clean_bos_5 = bool(
+    raw_bos_5 = bool(
         candle_ok
         and bos_body_ok
         and tight_wick
         and ((is_buy and c > smc["int_high_5"]) or (not is_buy and c < smc["int_low_5"]))
     )
+
+    # v3.0 Lock #1 & #2: First-bar BOS originating near Tenkan (no chasing 6th/7th parabolic bar)
+    bos_stretch_ok = bool(
+        open_tenkan_atr <= BOS_OPEN_MAX_TENKAN_ATR
+        and dist_tenkan_atr <= BOS_CLOSE_MAX_TENKAN_ATR
+        and dist_kijun_atr <= BOS_CLOSE_MAX_KIJUN_ATR
+    )
+    prev_bos = bool(smc.get("prev_already_bos_buy" if is_buy else "prev_already_bos_sell", False))
+    same_7 = int(smc.get("same_dir_bull_7" if is_buy else "same_dir_bear_7", 0))
+    bos_fresh_ok = bool(
+        (not prev_bos or (strong_htf_momentum and open_tenkan_atr <= 0.80))
+        and (same_7 < 6 or strong_htf_momentum)
+    )
+
+    clean_bos_20 = bool(raw_bos_20 and bos_stretch_ok and bos_fresh_ok)
+    clean_bos_5 = bool(raw_bos_5 and bos_stretch_ok and bos_fresh_ok)
     has_confirm_trigger = bool(pullback_bounce or clean_bos_20 or clean_bos_5)
+    fomo_blocked = bool(
+        (raw_pullback_bounce or raw_bos_20 or raw_bos_5)
+        and (not has_confirm_trigger or not rsi_5m_ok)
+    )
 
     near_pullback = bool(tapped_fvg or tapped_ob or tapped_tenkan or tapped_kijun) or (
         abs(c - ichi["tenkan"]) <= 1.2 * atr
@@ -736,12 +820,16 @@ def _evaluate_direction(
         or (smc["nearest_bear_fvg"] is not None and not is_buy and 0 <= smc["nearest_bear_fvg"]["bottom"] - c <= 1.5 * atr)
     )
 
-    # Structural SL (Param #12 Buffer SL = 1.0 * ATR15) & 550-bar 5m + 240-bar 1h HTF obstacle R:R
+    # v3.0 Lock #5: Structural SL anchored under Tenkan & 2-bar launch base (never floating in mid-air)
     htf_bear = (smc_1h.get("bear_fvgs", []) + smc_1h.get("bear_obs", [])) if smc_1h else []
     htf_bull = (smc_1h.get("bull_fvgs", []) + smc_1h.get("bull_obs", [])) if smc_1h else []
     nearest_htf: dict[str, Any] | None = None
     if is_buy:
-        base_sl = min(tapped_zone["bottom"], l) if tapped_zone is not None else l
+        base_sl = (
+            min(tapped_zone["bottom"], l)
+            if tapped_zone is not None
+            else min(float(smc.get("recent_low_2", l)), ichi["tenkan"], l)
+        )
         sl_est = base_sl - 1.0 * atr
         risk = max(c - sl_est, 1.0 * atr)
         obstacle_candidates: list[tuple[float, dict[str, Any] | None]] = (
@@ -749,7 +837,7 @@ def _evaluate_direction(
             + [(max(z["bottom"], c), None) for z in smc["bear_obs"] if z["top"] > c]
             + [(max(z["bottom"], c), z) for z in htf_bear if z["top"] > c]
         )
-        if not clean_bos_20 and smc["swing_high_20"] > c + 0.05 * atr:
+        if not (raw_bos_20 or clean_bos_20) and smc["swing_high_20"] > c + 0.05 * atr:
             obstacle_candidates.append((smc["swing_high_20"], None))
         if obstacle_candidates:
             nearest_raw, nearest_htf = min(obstacle_candidates, key=lambda x: (x[0], 0 if x[1] is not None else 1))
@@ -759,7 +847,11 @@ def _evaluate_direction(
         room = max(obstacle - c, 0.0)
         room_unclamped = (nearest_raw - c) if nearest_raw is not None else float("inf")
     else:
-        base_sl = max(tapped_zone["top"], h) if tapped_zone is not None else h
+        base_sl = (
+            max(tapped_zone["top"], h)
+            if tapped_zone is not None
+            else max(float(smc.get("recent_high_2", h)), ichi["tenkan"], h)
+        )
         sl_est = base_sl + 1.0 * atr
         risk = max(sl_est - c, 1.0 * atr)
         obstacle_candidates = (
@@ -767,7 +859,7 @@ def _evaluate_direction(
             + [(min(z["top"], c), None) for z in smc["bull_obs"] if z["bottom"] < c]
             + [(min(z["top"], c), z) for z in htf_bull if z["bottom"] < c]
         )
-        if not clean_bos_20 and smc["swing_low_20"] < c - 0.05 * atr:
+        if not (raw_bos_20 or clean_bos_20) and smc["swing_low_20"] < c - 0.05 * atr:
             obstacle_candidates.append((smc["swing_low_20"], None))
         if obstacle_candidates:
             nearest_raw, nearest_htf = max(obstacle_candidates, key=lambda x: (x[0], 1 if x[1] is not None else 0))
@@ -784,7 +876,9 @@ def _evaluate_direction(
     tp4_est = c + (5.0 * risk if is_buy else -5.0 * risk)
     runner_clear = (risk > 0) and (room_unclamped >= 3.5 * risk)
 
-    safety_core = bool(outside_kumo and di_aligned and adx_strict and has_confirm_trigger and rr_struct >= 2.0)
+    safety_core = bool(
+        outside_kumo and di_aligned and adx_strict and htf_1h_ok and rsi_5m_ok and has_confirm_trigger and rr_struct >= 2.0
+    )
     soft_misses = sum([not tk_strict, not rsi_strict])
     all_soft_ok = bool(tk_soft_ok and rsi_soft_ok)
 
@@ -797,7 +891,9 @@ def _evaluate_direction(
         cycle_status = f"A+_{direction}"
     elif is_b_plus:
         cycle_status = f"B+_{direction}"
-    elif outside_kumo and di_aligned and adx_strict and rsi_strict and not has_confirm_trigger and near_pullback:
+    elif outside_kumo and di_aligned and adx_strict and rsi_strict and htf_1h_ok and (
+        (not has_confirm_trigger and near_pullback) or fomo_blocked
+    ):
         cycle_status = "PULLBACK"
     elif outside_kumo and di_aligned and adx_soft_ok:
         cycle_status = "WATCH"
@@ -820,9 +916,9 @@ def _evaluate_direction(
         score += 15
     elif rsi_soft_ok:
         score += 8
-    if has_confirm_trigger:
+    if has_confirm_trigger and rsi_5m_ok and htf_1h_ok:
         score += 20
-    elif near_pullback:
+    elif near_pullback or fomo_blocked:
         score += 10
 
     if cycle_status.startswith("A+"):
@@ -846,6 +942,10 @@ def _evaluate_direction(
         "score": int(score),
         "candle_ok": candle_ok,
         "has_confirm_trigger": has_confirm_trigger,
+        "fomo_blocked": fomo_blocked,
+        "htf_1h_ok": htf_1h_ok,
+        "rsi_5m_ok": rsi_5m_ok,
+        "dist_tenkan_atr": round(dist_tenkan_atr, 2),
         "trigger_kind": trigger_kind,
         "entry_est": c,
         "sl_est": sl_est,
@@ -909,14 +1009,25 @@ def _analyze_with_context(
 
     ichi = compute_ichimoku(closed_5m)
     dmi = compute_dmi_and_atr15(closed_5m, dmi_period=14, atr_period=15)
+    rsi_5m = compute_rsi([b["close"] for b in closed_5m], period=14)
     rsi_1h = compute_rsi([b["close"] for b in closed_60m], period=9)
     if rsi_1h is None:
         rsi_1h = compute_rsi([b["close"] for b in bars_60m], period=9)
+    htf_trend: dict[str, Any] | None = None
+    if len(closed_60m) >= 30:
+        ichi_1h = compute_ichimoku(closed_60m)
+        dmi_1h = compute_dmi_and_atr15(closed_60m, dmi_period=14, atr_period=15)
+        htf_trend = {
+            "state": ichi_1h["state"],
+            "adx": dmi_1h["adx"],
+            "plus_di": dmi_1h["plus_di"],
+            "minus_di": dmi_1h["minus_di"],
+        }
     smc = detect_smc_zones_180(closed_5m, dmi["atr15_series"], lookback=550)
     smc_1h = detect_htf_obstacles_1h(closed_60m, lookback=240, min_fvg_atr=0.25)
 
-    buy_eval = _evaluate_direction("BUY", closed_bar, ichi, dmi, rsi_1h, smc, smc_1h=smc_1h)
-    sell_eval = _evaluate_direction("SELL", closed_bar, ichi, dmi, rsi_1h, smc, smc_1h=smc_1h)
+    buy_eval = _evaluate_direction("BUY", closed_bar, ichi, dmi, rsi_1h, smc, smc_1h=smc_1h, rsi_5m=rsi_5m, htf_trend=htf_trend)
+    sell_eval = _evaluate_direction("SELL", closed_bar, ichi, dmi, rsi_1h, smc, smc_1h=smc_1h, rsi_5m=rsi_5m, htf_trend=htf_trend)
 
     rank_order = {"A+_BUY": 5, "A+_SELL": 5, "B+_BUY": 4, "B+_SELL": 4, "PULLBACK": 3, "WATCH": 2, "NO-TRADE": 1}
     best = max(
@@ -965,8 +1076,13 @@ def _analyze_with_context(
     elif blocked_by_risk:
         note = f"Risque lot min ${lot_info['min_lot_risk_usd']:.2f}>${MAX_MIN_LOT_RISK_USD:.2f} (plafond)"
     elif status == "PULLBACK":
-        need = "bougie VERTE fermée" if best["direction"] == "BUY" else "bougie ROUGE fermée"
-        note = f"Repli {best['direction']} -> attend {need} | {pre_stage_watch}"
+        if best.get("fomo_blocked"):
+            dt_txt = f"{best['dist_tenkan_atr']:.1f} ATR" if best.get("dist_tenkan_atr") is not None else "étiré"
+            rsi5_txt = f", RSI5m={rsi_5m:.0f}" if rsi_5m is not None else ""
+            note = f"Anti-FOMO ({dt_txt} > Tenkan{rsi5_txt}) -> attend repli Tenkan {ichi['tenkan']:.{prec}f} | {pre_stage_watch}"
+        else:
+            need = "bougie VERTE fermée" if best["direction"] == "BUY" else "bougie ROUGE fermée"
+            note = f"Repli {best['direction']} -> attend {need} | {pre_stage_watch}"
     else:
         reasons = []
         if ichi["state"] == "IN_KUMO":
@@ -976,10 +1092,23 @@ def _analyze_with_context(
         elif dmi["adx"] < ADX_STRICT_MIN:
             adx_str = f"{dmi['adx']:.2f}" if dmi["adx"] >= (ADX_STRICT_MIN - 0.10) else f"{dmi['adx']:.1f}"
             reasons.append(f"ADX {adx_str}<{int(ADX_STRICT_MIN)}")
+        if htf_trend is not None and not best.get("htf_1h_ok", True):
+            st1h = htf_trend.get("state", "N/D")
+            adx1h = htf_trend.get("adx")
+            if st1h == "IN_KUMO":
+                reasons.append("1h IN_KUMO")
+            elif st1h != ("ABOVE_KUMO" if best["direction"] == "BUY" else "BELOW_KUMO"):
+                reasons.append(f"Contre-1h ({st1h})")
+            elif adx1h is not None and adx1h < ADX_1H_MIN:
+                reasons.append(f"ADX1h {adx1h:.1f}<{int(ADX_1H_MIN)}")
+            else:
+                reasons.append("DI 1h opposé")
         if rsi_1h is None:
             reasons.append("RSI1h N/D")
         elif not (25.0 <= rsi_1h <= 68.0):
             reasons.append(f"RSI 1h={rsi_1h:.0f}")
+        if best.get("fomo_blocked"):
+            reasons.append(f"Anti-FOMO ({best.get('dist_tenkan_atr', 0):.1f}ATR)")
         if best["has_confirm_trigger"] and best["rr_struct"] is not None and best["rr_struct"] < 2.0:
             hz = best.get("htf_obstacle")
             if hz is not None:
@@ -1023,7 +1152,11 @@ def _analyze_with_context(
         "kijun": round(ichi["kijun"], prec),
         "adx": dmi["adx"],
         "atr15": round(atr15, prec) if atr15 is not None else None,
+        "rsi_5m": rsi_5m,
         "rsi_1h": rsi_1h,
+        "kumo_1h": htf_trend["state"] if htf_trend else "N/D",
+        "adx_1h": htf_trend["adx"] if htf_trend else None,
+        "dist_tenkan_atr": best.get("dist_tenkan_atr"),
         "ceiling_20": round(smc["swing_high_20"], prec),
         "floor_20": round(smc["swing_low_20"], prec),
         "obstacle": round(best["obstacle"], prec) if best["obstacle"] is not None else None,
@@ -1153,7 +1286,7 @@ async def run_once_async(
     watches = [r for r in results if r["status"] == "WATCH"]
 
     payload: dict[str, Any] = {
-        "scanner_version": "v2.9",
+        "scanner_version": "v3.0",
         "scan_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "elapsed_s": elapsed,
         "symbols_fetched": sum(1 for item in watchlist if (item["symbol"], "5") in raw_data),
